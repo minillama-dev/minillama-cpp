@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cwctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>

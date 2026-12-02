@@ -20,7 +20,7 @@ Standalone, zero-Python-dependency native C++20 runtime for MiniLlama — featur
 - **Optional Embedded Python (`minillama python install` / `minillama comfy install`)**: Core MiniLlama runs 100% natively in C++20; when you opt into ComfyUI Media Studio or Python tooling, MiniLlama automatically sets up an isolated portable Python 3.11 runtime.
 - **Multi-Threaded Native SD Converter (`minillama convert`)**: Streaming `.safetensors` converter producing OCP **FP8** (`*_fp8.safetensors`), **8-Bit `Q8_0`** GGUF v3, or **4-Bit `Q4_0`** GGUF v3 at **>1.5 GB/s** using a 65 KB FP16/BF16 LUT and parallel worker threads.
 - **OpenAI-Compatible Local API & System Tray**: Drop-in `/v1/*` and `/api/*` endpoints on `127.0.0.1:11434`, native desktop tray integration, and optional **Phone Link** LAN QR pairing.
-- **Self-Contained Android APK (`mobile/android/`)**: Runs GGUF LLMs and Stable Diffusion directly on Android via Vulkan GPU, CPU, Hybrid, or NPU modes, with hardened zero-leak privacy headers and built-in auto-updater.
+- **Self-Contained Android APK (`mobile/android/`)**: Runs GGUF LLMs and Stable Diffusion directly on Android via Vulkan GPU, CPU, Hybrid, or NPU modes, with hardened zero-leak privacy headers and a built-in **GitHub Releases Self-Updater** (SHA-256 verified in-place upgrades with zero PC required).
 
 ---
 
