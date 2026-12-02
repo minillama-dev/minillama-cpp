@@ -29,3 +29,9 @@ jobs:
           else
             ./build/test_minillama_cpp
           fi
+      - name: Verify macOS Apple Silicon (arm64) Build
+        if: runner.os == 'macOS'
+        run: |
+          cmake -S . -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build-arm64 --parallel
+          lipo -info ./build-arm64/minillama ./build-arm64/minillama_installer_unix_stub
