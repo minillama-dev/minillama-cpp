@@ -1,0 +1,29 @@
+name: C++20 Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Run C++ Unit & Server Tests
+        shell: bash
+        run: |
+          if [ -f ./build/Release/test_minillama_cpp.exe ]; then
+            ./build/Release/test_minillama_cpp.exe
+          elif [ -f ./build/test_minillama_cpp.exe ]; then
+            ./build/test_minillama_cpp.exe
+          else
+            ./build/test_minillama_cpp
+          fi
