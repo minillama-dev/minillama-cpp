@@ -1047,7 +1047,7 @@ void write_engine_support_cache(const json& d) {
     if (ofs) ofs << d.dump(2);
 }
 
-std::set<std::string> strata_supported_arches() {
+[[maybe_unused]] std::set<std::string> strata_supported_arches() {
     std::set<std::string> arches = {"hy4", "hy4flash", "inkling2", "inkling2_loop", "qwen35moe", "qwen4exp"};
     json c = read_engine_support_cache();
     if (c.contains("strata") && c["strata"].is_object() && c["strata"].contains("arches") && c["strata"]["arches"].is_array()) {
