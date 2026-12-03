@@ -32,7 +32,7 @@
 namespace {
 
 constexpr wchar_t kAppName[] = L"MiniLlama";
-constexpr wchar_t kAppVersion[] = L"1.2.0-cpp";
+constexpr wchar_t kAppVersion[] = L"0.2.1";
 constexpr wchar_t kPublisher[] = L"MiniLlama";
 constexpr wchar_t kUninstallRegKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MiniLlama";
@@ -1244,7 +1244,7 @@ bool parse_cli_args(InstallerOptions& opts, std::wstring& err) {
 
 std::wstring build_usage_text() {
     return
-        L"MiniLlama Setup (v1.2.0-cpp)\n\n"
+        L"MiniLlama Setup (v0.2.1)\n\n"
         L"Usage:\n"
         L"  MiniLlama-Setup.exe [options]\n\n"
         L"Options:\n"
@@ -1752,7 +1752,7 @@ void paint_gui(GuiState& st, HDC hdc_screen) {
     draw_round_rect(hdc, pill_rc, sx(st, 11), kColPillBg, kColBorder, 1);
     SelectObject(hdc, st.font_small);
     SetTextColor(hdc, RGB(180, 172, 255));
-    DrawTextW(hdc, L"v1.2.0 · C++20", -1, &pill_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"v0.2.1 · C++20", -1, &pill_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     RECT sub_rc{pad + sx(st, 56), sx(st, 44), w - pad, sx(st, 66)};
     SelectObject(hdc, st.font_small);

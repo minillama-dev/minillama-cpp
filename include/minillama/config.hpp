@@ -10,7 +10,7 @@ namespace minillama::config {
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-constexpr const char* kVersion = "1.2.0-cpp";
+constexpr const char* kVersion = "0.2.1";
 
 fs::path config_dir();
 fs::path data_dir();

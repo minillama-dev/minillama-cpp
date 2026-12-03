@@ -70,7 +70,7 @@ std::string bytes_to_hex_lower(const uint8_t* data, size_t len) {
 }
 
 #ifdef _WIN32
-constexpr wchar_t kUserAgent[] = L"MiniLlama/1.2.0-cpp";
+constexpr wchar_t kUserAgent[] = L"MiniLlama/0.2.1";
 constexpr size_t kDownloadChunkSize = 128 * 1024;
 
 struct WinHttpHandle {
@@ -668,7 +668,7 @@ bool download_file_once(const std::string& url,
     return true;
 }
 #else
-constexpr char kUserAgent[] = "MiniLlama/1.2.0-cpp";
+constexpr char kUserAgent[] = "MiniLlama/0.2.1";
 
 // Pure C++20 RFC 6234 SHA-256 implementation (zero external crypto dependencies).
 struct Sha256Context {

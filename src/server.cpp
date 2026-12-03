@@ -3,6 +3,12 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 #include "httplib.h"
@@ -30,10 +36,12 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -316,42 +324,126 @@ double round1(double v) {
     return std::round(v * 10.0) / 10.0;
 }
 
+std::string format_gpu_display_name(const std::vector<const hw::GpuInfo*>& gpus, const std::string& fallback_name) {
+    if (gpus.empty()) return fallback_name;
+    if (gpus.size() == 1) return gpus[0]->name.empty() ? fallback_name : gpus[0]->name;
+    std::vector<std::pair<std::string, int>> grouped;
+    for (const auto* g : gpus) {
+        std::string nm = g->name.empty() ? "GPU" : g->name;
+        bool found = false;
+        for (auto& kv : grouped) {
+            if (kv.first == nm) {
+                ++kv.second;
+                found = true;
+                break;
+            }
+        }
+        if (!found) grouped.emplace_back(std::move(nm), 1);
+    }
+    if (grouped.size() == 1) {
+        return std::to_string(grouped[0].second) + "x " + grouped[0].first;
+    }
+    std::string label;
+    int shown = 0;
+    for (size_t i = 0; i < std::min<size_t>(2, grouped.size()); ++i) {
+        if (i > 0) label += " + ";
+        if (grouped[i].second > 1) label += std::to_string(grouped[i].second) + "x ";
+        label += grouped[i].first;
+        shown += grouped[i].second;
+    }
+    if (grouped.size() > 2) {
+        int extra = static_cast<int>(gpus.size()) - shown;
+        if (extra > 0) label += " (+" + std::to_string(extra) + " GPUs)";
+    }
+    return label;
+}
+
 json build_recommendations_json(double override_vram_gb, bool force_refresh) {
-    // Always probe real-time available VRAM / free RAM BEFORE recommending models
+    // Always probe real-time available VRAM across single or multiple GPUs / free RAM BEFORE recommending models
     const auto sys = hw::detect_system(true);
-    uint64_t best_total_mb = 0;
-    uint64_t best_avail_mb = 0;
-    bool found_gpu = false;
-    std::string gpu_name = sys.cpu_name.empty() ? "Local Device" : sys.cpu_name;
+
+    std::vector<const hw::GpuInfo*> discrete_gpus;
     for (const auto& g : sys.gpus) {
-        const uint64_t avail = g.vram_free_mb > 0 ? g.vram_free_mb : g.vram_total_mb;
-        if (!found_gpu || avail > best_avail_mb) {
-            found_gpu = true;
-            best_total_mb = g.vram_total_mb;
-            best_avail_mb = avail;
-            if (!g.name.empty()) gpu_name = g.name;
+        if (g.vram_total_mb >= 1024) discrete_gpus.push_back(&g);
+    }
+    std::vector<const hw::GpuInfo*> compute_gpus = discrete_gpus;
+    if (compute_gpus.empty()) {
+        for (const auto& g : sys.gpus) {
+            if (g.vram_total_mb > 0) compute_gpus.push_back(&g);
         }
     }
+
+    uint64_t best_total_mb = 0;
+    uint64_t best_avail_mb = 0;
+    uint64_t total_vram_mb = 0;
+    uint64_t avail_vram_mb = 0;
+    uint64_t used_vram_mb = 0;
+    json gpu_summaries = json::array();
+
+    for (size_t i = 0; i < compute_gpus.size(); ++i) {
+        const auto& g = *compute_gpus[i];
+        const uint64_t avail = g.vram_free_mb > 0 ? g.vram_free_mb : g.vram_total_mb;
+        const uint64_t used = (g.vram_total_mb >= avail) ? (g.vram_total_mb - avail) : 0;
+        total_vram_mb += g.vram_total_mb;
+        avail_vram_mb += avail;
+        used_vram_mb += used;
+        if (i == 0 || avail > best_avail_mb || (avail == best_avail_mb && g.vram_total_mb > best_total_mb)) {
+            best_total_mb = g.vram_total_mb;
+            best_avail_mb = avail;
+        }
+        const std::string g_backend = (g.vendor == "nvidia") ? "cuda" : (g.vendor == "apple" ? "metal" : "vulkan");
+        gpu_summaries.push_back(json{
+            {"index", i},
+            {"name", g.name.empty() ? ("GPU " + std::to_string(i)) : g.name},
+            {"vendor", g.vendor},
+            {"backend", g_backend},
+            {"vram_total_mb", g.vram_total_mb},
+            {"vram_free_mb", avail},
+            {"vram_used_mb", used},
+            {"vram_total_gb", round1(static_cast<double>(g.vram_total_mb) / 1024.0)},
+            {"vram_avail_gb", round1(static_cast<double>(avail) / 1024.0)},
+            {"vram_used_gb", round1(static_cast<double>(used) / 1024.0)}
+        });
+    }
+
+    const size_t gpu_count = compute_gpus.size();
+    const bool multi_gpu = gpu_count > 1;
+    const std::string fallback_name = sys.cpu_name.empty() ? "Local Device" : sys.cpu_name;
+    const std::string gpu_name = format_gpu_display_name(compute_gpus, fallback_name);
+
     const double ram_total_gb = round1(std::max(1.0, static_cast<double>(sys.ram_total_mb) / 1024.0));
     const uint64_t raw_ram_avail = sys.ram_avail_mb > 0 ? sys.ram_avail_mb : (sys.ram_total_mb / 2);
     const double ram_avail_gb = round1(std::max(0.5, static_cast<double>(raw_ram_avail) / 1024.0));
-    const double vram_total_gb = best_total_mb > 0 ? round1(static_cast<double>(best_total_mb) / 1024.0) : 0.0;
-    const double vram_avail_gb = best_total_mb > 0 ? round1(static_cast<double>(best_avail_mb) / 1024.0) : 0.0;
-    const double vram_used_gb = round1(std::max(0.0, vram_total_gb - vram_avail_gb));
 
+    const double vram_total_gb = total_vram_mb > 0 ? round1(static_cast<double>(total_vram_mb) / 1024.0) : 0.0;
+    const double vram_avail_gb = total_vram_mb > 0 ? round1(static_cast<double>(avail_vram_mb) / 1024.0) : 0.0;
+    const double vram_used_gb = round1(std::max(0.0, static_cast<double>(used_vram_mb) / 1024.0));
+    const double single_total_gb = best_total_mb > 0 ? round1(static_cast<double>(best_total_mb) / 1024.0) : 0.0;
+    const double single_avail_gb = best_total_mb > 0 ? round1(static_cast<double>(best_avail_mb) / 1024.0) : 0.0;
+
+    double llm_budget_gb = 4.0;
+    double media_budget_gb = 4.0;
     double budget_gb = 4.0;
     std::string mode = "gpu";
     if (override_vram_gb > 0.0) {
-        budget_gb = round1(override_vram_gb);
+        llm_budget_gb = round1(override_vram_gb);
+        media_budget_gb = llm_budget_gb;
+        budget_gb = llm_budget_gb;
         mode = "custom";
-    } else if (best_total_mb >= 1024) {
-        // Strictly cap recommendations to currently AVAILABLE free VRAM minus 0.5 GB KV headroom
-        budget_gb = round1(std::max(0.0, vram_avail_gb - 0.5));
-        mode = "gpu";
+    } else if (total_vram_mb >= 1024 && gpu_count >= 1) {
+        // LLMs span combined available VRAM across all compute GPUs via --split-mode layer
+        llm_budget_gb = round1(std::max(0.0, vram_avail_gb - 0.5 * static_cast<double>(gpu_count)));
+        // Diffusion UNets execute on the primary GPU (secondary GPUs can offload CLIP/VAE)
+        media_budget_gb = round1(std::max(0.0, single_avail_gb - 0.5));
+        budget_gb = llm_budget_gb;
+        mode = multi_gpu ? "multi_gpu" : "gpu";
     } else {
-        budget_gb = round1(std::max(0.5, ram_avail_gb - 1.0));
+        llm_budget_gb = round1(std::max(0.5, ram_avail_gb - 1.0));
+        media_budget_gb = llm_budget_gb;
+        budget_gb = llm_budget_gb;
         mode = "ram";
     }
+    const double single_cap = std::max(0.0, single_avail_gb - 0.5);
 
     static std::mutex cache_mu;
     static int64_t cached_ts = 0;
@@ -494,8 +586,12 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
                 if (tail5 == "-gguf" || tail5 == "_gguf") clean_nm.resize(clean_nm.size() - 5);
             }
             const std::string spec = chosen_file.empty() ? (repo_id + ":" + quant) : (repo_id + ":" + chosen_file);
-            json tags = json::array({"Trending #" + std::to_string(rank), quant});
-            if (has_vision) tags.push_back("Vision");
+            const bool needs_split = multi_gpu && single_cap > 0.0 && est_gb > single_cap;
+            json tags = json::array();
+            if (needs_split) tags.push_back("Multi-GPU Split");
+            tags.push_back("Trending #" + std::to_string(rank));
+            tags.push_back(quant);
+            if (has_vision && tags.size() < 4) tags.push_back("Vision");
 
             llm_list.push_back(json{
                 {"id", repo_id},
@@ -505,6 +601,7 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
                 {"params_b", round1(params_b)},
                 {"est_gb", est_gb},
                 {"vision", has_vision},
+                {"multi_gpu_split", needs_split},
                 {"likes", row.value("likes", 0)},
                 {"downloads", row.value("downloads", 0)},
                 {"trending", true},
@@ -523,8 +620,10 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
         double params_b; double est_gb; bool vision; const char* desc;
     };
     static const CuratedLlm kCurated[] = {
+        {"bartowski/Llama-3.3-70B-Instruct-GGUF", "Llama 3.3 70B Instruct", "bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M", "Q4_K_M", 70.6, 43.5, false, "Frontier-class 70B assistant spanning high-VRAM multi-GPU rigs via automatic layer split."},
         {"Qwen/Qwen3-32B-GGUF", "Qwen3 32B", "Qwen/Qwen3-32B-GGUF:Q4_K_M", "Q4_K_M", 32.8, 20.4, false, "Desktop powerhouse for complex coding, architecture, and deep reasoning."},
-        {"ggml-org/gemma-3-27b-it-GGUF", "Gemma 3 27B Vision", "ggml-org/gemma-3-27b-it-GGUF:Q4_K_M", "Q4_K_M", 27.0, 17.2, true, "Flagship multimodal model with visual understanding for 20 GB+ VRAM."},
+        {"ggml-org/gemma-3-27b-it-GGUF", "Gemma 3 27B Vision", "ggml-org/gemma-3-27b-it-GGUF:Q4_K_M", "Q4_K_M", 27.0, 17.2, true, "Flagship multimodal model with visual understanding for 18 GB+ VRAM."},
+        {"bartowski/Mistral-Small-3.1-24B-Instruct-2503-GGUF", "Mistral Small 3.1 24B", "bartowski/Mistral-Small-3.1-24B-Instruct-2503-GGUF:Q4_K_M", "Q4_K_M", 24.0, 15.2, false, "Fast 24B coding, tool-calling, and long-context model for 16 GB+ single or multi-GPU."},
         {"Qwen/Qwen3-14B-GGUF", "Qwen3 14B", "Qwen/Qwen3-14B-GGUF:Q4_K_M", "Q4_K_M", 14.8, 9.6, false, "Near-frontier reasoning, math, and software engineering on 12 GB+ GPUs."},
         {"ggml-org/gemma-3-12b-it-GGUF", "Gemma 3 12B Vision", "ggml-org/gemma-3-12b-it-GGUF:Q4_K_M", "Q4_K_M", 12.2, 8.1, true, "High-accuracy multimodal vision + text assistant for 10 GB+ GPUs."},
         {"Qwen/Qwen3-8B-GGUF", "Qwen3 8B", "Qwen/Qwen3-8B-GGUF:Q4_K_M", "Q4_K_M", 8.2, 5.4, false, "Sweet-spot 8B reasoning, coding, and writing model for 6 GB+ GPUs."},
@@ -536,14 +635,18 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
     };
     for (const auto& c : kCurated) {
         if (llm_list.size() >= 8) break;
-        if (c.est_gb > budget_gb) continue;
+        if (c.est_gb > llm_budget_gb) continue;
         std::string lid = to_lower_ascii(c.id);
         if (std::find(seen_ids.begin(), seen_ids.end(), lid) != seen_ids.end()) continue;
-        json tags = json::array({c.quant});
+        const bool needs_split = multi_gpu && single_cap > 0.0 && c.est_gb > single_cap;
+        json tags = json::array();
+        if (needs_split) tags.push_back("Multi-GPU Split");
+        tags.push_back(c.quant);
         if (c.vision) tags.push_back("Vision");
         llm_list.push_back(json{
             {"id", c.id}, {"name", c.name}, {"spec", c.spec}, {"quant", c.quant},
             {"params_b", c.params_b}, {"est_gb", c.est_gb}, {"vision", c.vision},
+            {"multi_gpu_split", needs_split},
             {"likes", 0}, {"downloads", 0}, {"trending", false},
             {"installed", is_installed(c.id, c.name)}, {"fits", true},
             {"desc", c.desc}, {"tags", tags}
@@ -554,7 +657,7 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
         json fitted = json::array();
         for (auto it : items) {
             const double est = it.value("est_gb", 0.0);
-            if (est <= budget_gb) {
+            if (est <= media_budget_gb) {
                 it["fits"] = true;
                 fitted.push_back(it);
             }
@@ -586,16 +689,24 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
         {"live_hf", live_ok},
         {"hardware", {
             {"gpu_name", gpu_name},
+            {"gpu_count", gpu_count},
+            {"multi_gpu", multi_gpu},
+            {"gpus", gpu_summaries},
             {"backend", sys.recommended_backend},
             {"vram_gb", vram_total_gb},
             {"vram_total_gb", vram_total_gb},
             {"vram_avail_gb", vram_avail_gb},
             {"vram_used_gb", vram_used_gb},
+            {"single_gpu_vram_total_gb", single_total_gb},
+            {"single_gpu_vram_avail_gb", single_avail_gb},
+            {"helper_gpu_available", multi_gpu},
             {"free_measured", true},
             {"ram_gb", ram_total_gb},
             {"ram_total_gb", ram_total_gb},
             {"ram_avail_gb", ram_avail_gb},
             {"budget_gb", budget_gb},
+            {"llm_budget_gb", llm_budget_gb},
+            {"media_budget_gb", media_budget_gb},
             {"mode", mode}
         }},
         {"llm", llm_list},
@@ -818,6 +929,469 @@ json ollama_model_entry(const models::ModelInfo& m) {
     };
 }
 
+// -----------------------------------------------------------------------------
+// MiniLlama App Auto-Updater (GitHub Releases ONLY; Beta releases are opt-in)
+// -----------------------------------------------------------------------------
+constexpr const char* kAppGithubRepo = "minillama-dev/minillama-cpp";
+constexpr const char* kAppReleasesApiUrl =
+    "https://api.github.com/repos/minillama-dev/minillama-cpp/releases?per_page=20";
+
+std::tuple<int, int, int, int, int> parse_app_version(const std::string& raw, bool is_beta_hint = false) {
+    static const std::regex semver_re(
+        R"(v?(\d+)\.(\d+)\.(\d+)(?:[-._]?(?:(beta|alpha|rc)[-._]?(\d+)?))?)",
+        std::regex::icase);
+    std::smatch m;
+    if (!std::regex_search(raw, m, semver_re)) {
+        return {0, 0, 0, is_beta_hint ? 0 : 1, 0};
+    }
+    int major = 0, minor = 0, patch = 0, pre_num = 0;
+    try { major = std::stoi(m[1].str()); } catch (...) {}
+    try { minor = std::stoi(m[2].str()); } catch (...) {}
+    try { patch = std::stoi(m[3].str()); } catch (...) {}
+    if (m[5].matched && !m[5].str().empty()) {
+        try { pre_num = std::stoi(m[5].str()); } catch (...) {}
+    }
+    const std::string low = to_lower_ascii(raw);
+    const bool is_pre = (m[4].matched && !m[4].str().empty()) || is_beta_hint || (low.find("beta") != std::string::npos);
+    return {major, minor, patch, is_pre ? 0 : 1, pre_num};
+}
+
+bool is_beta_release_obj(const json& rel) {
+    if (!rel.is_object()) return false;
+    if (rel.value("prerelease", false)) return true;
+    const std::string title = to_lower_ascii(rel.value("name", ""));
+    const std::string tag = to_lower_ascii(rel.value("tag_name", ""));
+    return (title.find("beta") != std::string::npos) || (tag.find("beta") != std::string::npos);
+}
+
+bool is_newer_app_version(const std::string& candidate_tag, const std::string& current_ver, bool candidate_is_beta) {
+    const auto cand = parse_app_version(candidate_tag, candidate_is_beta);
+    const auto cur = parse_app_version(current_ver, to_lower_ascii(current_ver).find("beta") != std::string::npos);
+    return cand > cur;
+}
+
+std::string expected_cpp_asset_name() {
+#ifdef _WIN32
+    return "minillama-windows-x64.exe";
+#elif defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+    return "minillama-macos-arm64";
+#else
+    return "minillama-macos-x64";
+#endif
+#else
+#if defined(__aarch64__) || defined(__arm64__)
+    return "minillama-linux-arm64";
+#else
+    return "minillama-linux-x64";
+#endif
+#endif
+}
+
+bool is_trusted_release_url(const std::string& url) {
+    return url.rfind("https://github.com/minillama-dev/minillama-cpp/releases/download/", 0) == 0 ||
+           url.rfind("https://objects.githubusercontent.com/", 0) == 0 ||
+           url.rfind("https://release-assets.githubusercontent.com/", 0) == 0;
+}
+
+fs::path current_executable_path() {
+#ifdef _WIN32
+    wchar_t buf[32768];
+    DWORD len = GetModuleFileNameW(nullptr, buf, 32768);
+    if (len > 0 && len < 32768) return fs::path(std::wstring(buf, len));
+    return {};
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz == 0) return {};
+    std::string buf(sz, '\0');
+    if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+        std::error_code ec;
+        return fs::weakly_canonical(fs::path(buf.c_str()), ec);
+    }
+    return {};
+#else
+    std::error_code ec;
+    return fs::read_symlink("/proc/self/exe", ec);
+#endif
+}
+
+struct AppUpdateState {
+    std::mutex mu;
+    int64_t cache_ts = 0;
+    json cached_releases = json::array();
+    std::string state = "idle";
+    int progress = 0;
+    std::string message = "Ready";
+    std::string error;
+    std::string target_tag;
+    std::string target_version;
+    bool restart_required = false;
+};
+
+AppUpdateState& app_update_state() {
+    static AppUpdateState st;
+    return st;
+}
+
+std::pair<bool, std::string> read_app_update_config() {
+    const json cfg = config::load_config();
+    const bool include_beta = config::get_bool(cfg, "app_update_include_beta", false);
+    std::string auto_mode = to_lower_ascii(config::get_string(cfg, "app_auto_update", "check"));
+    if (auto_mode != "off" && auto_mode != "check" && auto_mode != "auto") auto_mode = "check";
+    return {include_beta, auto_mode};
+}
+
+bool fetch_github_releases(bool force_refresh, json& out_releases, std::string* err_out = nullptr) {
+    auto& st = app_update_state();
+    const int64_t now_ts = current_unix_timestamp();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!force_refresh && st.cached_releases.is_array() && !st.cached_releases.empty() && (now_ts - st.cache_ts) < 300) {
+            out_releases = st.cached_releases;
+            return true;
+        }
+    }
+    auto resp = net::http_get(
+        kAppReleasesApiUrl,
+        {{"Accept", "application/vnd.github+json"},
+         {"User-Agent", std::string("MiniLlama/") + config::kVersion}},
+        10000);
+    if (!resp.ok() || resp.body.empty()) {
+        if (err_out) *err_out = resp.error.empty() ? ("GitHub API HTTP " + std::to_string(resp.status)) : resp.error;
+        return false;
+    }
+    json parsed = json::parse(resp.body, nullptr, false);
+    if (!parsed.is_array()) {
+        if (err_out) *err_out = "Unexpected GitHub Releases response";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.cached_releases = parsed;
+        st.cache_ts = now_ts;
+    }
+    out_releases = std::move(parsed);
+    return true;
+}
+
+json build_app_update_check_json(std::optional<bool> include_beta_override, bool force_refresh) {
+    const auto [cfg_beta, auto_mode] = read_app_update_config();
+    const bool eff_beta = include_beta_override.has_value() ? *include_beta_override : cfg_beta;
+
+    json releases = json::array();
+    std::string fetch_err;
+    if (!fetch_github_releases(force_refresh, releases, &fetch_err)) {
+        return json{
+            {"ok", false},
+            {"runtime", "cpp"},
+            {"repo", kAppGithubRepo},
+            {"current_version", config::kVersion},
+            {"include_beta", eff_beta},
+            {"auto_update", auto_mode},
+            {"update_available", false},
+            {"error", fetch_err}
+        };
+    }
+
+    int skipped_beta = 0;
+    const json* best_rel = nullptr;
+    std::tuple<int, int, int, int, int> best_key{0, 0, 0, 0, 0};
+
+    for (const auto& rel : releases) {
+        if (!rel.is_object() || rel.value("draft", false)) continue;
+        const std::string tag = rel.value("tag_name", "");
+        if (tag.empty()) continue;
+        const bool is_beta = is_beta_release_obj(rel);
+        if (is_beta && !eff_beta) {
+            ++skipped_beta;
+            continue;
+        }
+        const auto key = parse_app_version(tag, is_beta);
+        if (best_rel == nullptr || key > best_key) {
+            best_rel = &rel;
+            best_key = key;
+        }
+    }
+
+    if (best_rel == nullptr) {
+        return json{
+            {"ok", true},
+            {"runtime", "cpp"},
+            {"repo", kAppGithubRepo},
+            {"current_version", config::kVersion},
+            {"include_beta", eff_beta},
+            {"auto_update", auto_mode},
+            {"update_available", false},
+            {"latest_version", config::kVersion},
+            {"latest_tag", std::string("v") + config::kVersion},
+            {"latest_title", ""},
+            {"latest_is_beta", false},
+            {"release_url", std::string("https://github.com/") + kAppGithubRepo + "/releases"},
+            {"asset_name", nullptr},
+            {"asset_size", 0},
+            {"notes", ""},
+            {"skipped_beta_count", skipped_beta}
+        };
+    }
+
+    const std::string tag = best_rel->value("tag_name", "");
+    const bool is_beta = is_beta_release_obj(*best_rel);
+    std::string latest_ver = tag;
+    if (!latest_ver.empty() && (latest_ver[0] == 'v' || latest_ver[0] == 'V')) latest_ver.erase(0, 1);
+
+    const std::string want_asset = expected_cpp_asset_name();
+    std::string asset_name;
+    std::string asset_url;
+    uint64_t asset_size = 0;
+    if (best_rel->contains("assets") && (*best_rel)["assets"].is_array()) {
+        for (const auto& a : (*best_rel)["assets"]) {
+            if (!a.is_object()) continue;
+            const std::string nm = a.value("name", "");
+            if (to_lower_ascii(nm) == to_lower_ascii(want_asset)) {
+                asset_name = nm;
+                asset_url = a.value("browser_download_url", "");
+                asset_size = a.value("size", 0ULL);
+                break;
+            }
+        }
+    }
+
+    std::string notes = best_rel->value("body", "");
+    if (notes.size() > 4000) notes.resize(4000);
+
+    return json{
+        {"ok", true},
+        {"runtime", "cpp"},
+        {"repo", kAppGithubRepo},
+        {"current_version", config::kVersion},
+        {"include_beta", eff_beta},
+        {"auto_update", auto_mode},
+        {"update_available", is_newer_app_version(tag, config::kVersion, is_beta)},
+        {"latest_version", latest_ver},
+        {"latest_tag", tag},
+        {"latest_title", best_rel->value("name", tag)},
+        {"latest_is_beta", is_beta},
+        {"published_at", best_rel->value("published_at", "")},
+        {"release_url", best_rel->value("html_url", std::string("https://github.com/") + kAppGithubRepo + "/releases/tag/" + tag)},
+        {"asset_name", asset_name.empty() ? json(nullptr) : json(asset_name)},
+        {"asset_url", asset_url.empty() ? json(nullptr) : json(asset_url)},
+        {"asset_size", asset_size},
+        {"notes", notes},
+        {"skipped_beta_count", skipped_beta}
+    };
+}
+
+json build_app_update_status_json() {
+    const auto [cfg_beta, auto_mode] = read_app_update_config();
+    auto& st = app_update_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return json{
+        {"runtime", "cpp"},
+        {"repo", kAppGithubRepo},
+        {"current_version", config::kVersion},
+        {"include_beta", cfg_beta},
+        {"auto_update", auto_mode},
+        {"state", st.state},
+        {"progress", st.progress},
+        {"message", st.message},
+        {"error", st.error.empty() ? json(nullptr) : json(st.error)},
+        {"target_tag", st.target_tag.empty() ? json(nullptr) : json(st.target_tag)},
+        {"target_version", st.target_version.empty() ? json(nullptr) : json(st.target_version)},
+        {"restart_required", st.restart_required}
+    };
+}
+
+json start_app_update_job(std::optional<bool> include_beta_override) {
+    auto& st = app_update_state();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.state == "checking" || st.state == "downloading" || st.state == "verifying" || st.state == "applying") {
+            return build_app_update_status_json();
+        }
+        st.state = "checking";
+        st.progress = 5;
+        st.message = "Checking official GitHub Releases…";
+        st.error.clear();
+        st.restart_required = false;
+    }
+
+    std::thread([include_beta_override]() {
+        auto set_st = [](const std::string& state, int prog, const std::string& msg,
+                         const std::string& err = "", bool restart_req = false) {
+            auto& s = app_update_state();
+            std::lock_guard<std::mutex> lk(s.mu);
+            s.state = state;
+            s.progress = prog;
+            s.message = msg;
+            s.error = err;
+            if (restart_req) s.restart_required = true;
+        };
+
+        try {
+            const auto [cfg_beta, _auto] = read_app_update_config();
+            const bool eff_beta = include_beta_override.has_value() ? *include_beta_override : cfg_beta;
+            json releases;
+            std::string err;
+            if (!fetch_github_releases(true, releases, &err)) {
+                set_st("error", 0, "Update check failed: " + err, err);
+                return;
+            }
+            const json* best_rel = nullptr;
+            std::tuple<int, int, int, int, int> best_key{0, 0, 0, 0, 0};
+            for (const auto& rel : releases) {
+                if (!rel.is_object() || rel.value("draft", false)) continue;
+                const std::string tag = rel.value("tag_name", "");
+                if (tag.empty()) continue;
+                const bool beta = is_beta_release_obj(rel);
+                if (beta && !eff_beta) continue;
+                const auto key = parse_app_version(tag, beta);
+                if (best_rel == nullptr || key > best_key) {
+                    best_rel = &rel;
+                    best_key = key;
+                }
+            }
+            if (best_rel == nullptr) {
+                set_st("done", 100, "No eligible GitHub release found.");
+                return;
+            }
+            const std::string tag = best_rel->value("tag_name", "");
+            const bool beta = is_beta_release_obj(*best_rel);
+            std::string ver = tag;
+            if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V')) ver.erase(0, 1);
+            {
+                auto& s = app_update_state();
+                std::lock_guard<std::mutex> lk(s.mu);
+                s.target_tag = tag;
+                s.target_version = ver;
+            }
+            if (!is_newer_app_version(tag, config::kVersion, beta)) {
+                set_st("done", 100, std::string("MiniLlama v") + config::kVersion + " is already up to date.");
+                return;
+            }
+
+            const std::string want_asset = expected_cpp_asset_name();
+            std::string asset_name, asset_url, sums_url;
+            if (best_rel->contains("assets") && (*best_rel)["assets"].is_array()) {
+                for (const auto& a : (*best_rel)["assets"]) {
+                    if (!a.is_object()) continue;
+                    const std::string nm = a.value("name", "");
+                    const std::string low = to_lower_ascii(nm);
+                    if (low == to_lower_ascii(want_asset)) {
+                        asset_name = nm;
+                        asset_url = a.value("browser_download_url", "");
+                    } else if (low == "sha256sums.txt") {
+                        sums_url = a.value("browser_download_url", "");
+                    }
+                }
+            }
+            if (asset_name.empty() || asset_url.empty()) {
+                set_st("error", 0, "Release " + tag + " is missing asset " + want_asset, "Missing release asset");
+                return;
+            }
+            if (!is_trusted_release_url(asset_url)) {
+                set_st("error", 0, "Blocked untrusted release asset URL", "Untrusted URL");
+                return;
+            }
+
+            std::string safe_tag = tag;
+            for (char& ch : safe_tag) {
+                if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '.' && ch != '_' && ch != '-') ch = '_';
+            }
+            const fs::path upd_dir = config::data_dir() / "updates" / safe_tag;
+            std::error_code ec;
+            fs::create_directories(upd_dir, ec);
+            const fs::path staged = upd_dir / asset_name;
+
+            set_st("downloading", 15, "Downloading " + asset_name + " (" + tag + ")…");
+            std::string dl_err;
+            bool dl_ok = net::download_file(
+                asset_url,
+                staged,
+                {{"User-Agent", std::string("MiniLlama/") + config::kVersion}},
+                [&](uint64_t got, uint64_t total, const std::string&) {
+                    if (total > 0) {
+                        int pct = 15 + static_cast<int>(std::min<uint64_t>(55, (got * 55) / total));
+                        auto& s = app_update_state();
+                        std::lock_guard<std::mutex> lk(s.mu);
+                        s.progress = pct;
+                    }
+                },
+                &dl_err);
+            if (!dl_ok) {
+                set_st("error", 0, "Download failed: " + dl_err, dl_err);
+                return;
+            }
+
+            if (!sums_url.empty() && is_trusted_release_url(sums_url)) {
+                set_st("verifying", 75, "Verifying SHA-256 checksum…");
+                auto sresp = net::http_get(sums_url, {{"User-Agent", std::string("MiniLlama/") + config::kVersion}}, 15000);
+                if (sresp.ok() && !sresp.body.empty()) {
+                    std::istringstream iss(sresp.body);
+                    std::string line, expected_hash;
+                    while (std::getline(iss, line)) {
+                        std::istringstream lss(line);
+                        std::string h, fname;
+                        if (lss >> h >> fname) {
+                            if (!fname.empty() && fname[0] == '*') fname.erase(0, 1);
+                            if (fname == asset_name && h.size() == 64) {
+                                expected_hash = to_lower_ascii(h);
+                                break;
+                            }
+                        }
+                    }
+                    if (!expected_hash.empty()) {
+                        const std::string actual = to_lower_ascii(net::sha256_file(staged));
+                        if (actual != expected_hash) {
+                            fs::remove(staged, ec);
+                            set_st("error", 0, "SHA-256 checksum mismatch for downloaded binary", "Checksum mismatch");
+                            return;
+                        }
+                    }
+                }
+            }
+
+            set_st("applying", 88, "Applying update to MiniLlama executable…");
+            const fs::path self_exe = current_executable_path();
+            if (self_exe.empty()) {
+                set_st("done", 100, "Downloaded verified binary to " + staged.string() + ". Replace executable and restart.", "", true);
+                return;
+            }
+
+#ifdef _WIN32
+            fs::path backup = self_exe;
+            backup += ".old";
+            MoveFileExW(self_exe.wstring().c_str(), backup.wstring().c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (!CopyFileW(staged.wstring().c_str(), self_exe.wstring().c_str(), FALSE)) {
+                // Roll back backup if copy fails
+                MoveFileExW(backup.wstring().c_str(), self_exe.wstring().c_str(), MOVEFILE_REPLACE_EXISTING);
+                set_st("error", 0, "Could not replace running executable (permission denied). Downloaded to: " + staged.string(), "Replace failed");
+                return;
+            }
+#else
+            ::chmod(staged.c_str(), 0755);
+            fs::path backup = self_exe;
+            backup += ".old";
+            fs::rename(self_exe, backup, ec);
+            ec.clear();
+            fs::copy_file(staged, self_exe, fs::copy_options::overwrite_existing, ec);
+            if (ec) {
+                std::error_code rb_ec;
+                fs::rename(backup, self_exe, rb_ec);
+                set_st("error", 0, "Could not replace executable: " + ec.message(), ec.message());
+                return;
+            }
+            ::chmod(self_exe.c_str(), 0755);
+#endif
+            set_st("done", 100, "Updated to " + tag + ". Restart MiniLlama to use the new version.", "", true);
+        } catch (const std::exception& e) {
+            set_st("error", 0, std::string("Update failed: ") + e.what(), e.what());
+        }
+    }).detach();
+
+    return build_app_update_status_json();
+}
+
 } // namespace
 
 struct MiniLlamaServer::Impl {
@@ -944,6 +1518,50 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     };
     svr.Get("/api/health", health_handler);
     svr.Get("/healthz", health_handler);
+
+    // MiniLlama App Auto-Updater (GitHub Releases only; beta releases opt-in only)
+    svr.Get("/api/app/update-check", [](const httplib::Request& req, httplib::Response& res) {
+        std::optional<bool> inc_beta;
+        if (req.has_param("include_beta")) {
+            inc_beta = req_flag(req, "include_beta");
+        }
+        send_json(res, build_app_update_check_json(inc_beta, req_flag(req, "refresh")));
+    });
+    svr.Get("/api/app/update-status", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, build_app_update_status_json());
+    });
+    svr.Post("/api/app/update-config", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        json cfg = config::load_config();
+        if (!cfg.is_object()) cfg = json::object();
+        if (body.contains("include_beta") && body["include_beta"].is_boolean()) {
+            cfg["app_update_include_beta"] = body["include_beta"].get<bool>();
+        }
+        if (body.contains("auto_update") && body["auto_update"].is_string()) {
+            std::string m = to_lower_ascii(body["auto_update"].get<std::string>());
+            if (m != "off" && m != "check" && m != "auto") {
+                send_error(res, 400, "auto_update must be 'off', 'check', or 'auto'");
+                return;
+            }
+            cfg["app_auto_update"] = m;
+        }
+        config::save_config(cfg);
+        const auto [inc_beta, auto_mode] = read_app_update_config();
+        send_json(res, json{{"ok", true}, {"include_beta", inc_beta}, {"auto_update", auto_mode}});
+    });
+    svr.Post("/api/app/update", [](const httplib::Request& req, httplib::Response& res) {
+        json body = json::object();
+        if (!req.body.empty()) parse_json_body(req, body);
+        std::optional<bool> inc_beta;
+        if (body.is_object() && body.contains("include_beta") && body["include_beta"].is_boolean()) {
+            inc_beta = body["include_beta"].get<bool>();
+        }
+        send_json(res, start_app_update_job(inc_beta), 202);
+    });
 
     svr.Post("/api/shutdown", [this](const httplib::Request& req, httplib::Response& res) {
         const bool is_loopback = (req.remote_addr == "127.0.0.1" ||

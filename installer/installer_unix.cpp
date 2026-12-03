@@ -44,7 +44,7 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* kAppVersion = "1.2.0-cpp";
+constexpr const char* kAppVersion = "0.2.1";
 constexpr char kPackMagic[8] = {'M', 'L', 'L', 'M', 'P', 'A', 'C', 'K'};
 constexpr uint32_t kPackVersion = 1;
 constexpr uint64_t kTrailerSize = 24;
@@ -842,7 +842,7 @@ constexpr const char* kInstallerHtml = R"HTML(<!doctype html>
         <p id="plat-sub">Detecting platform…</p>
       </div>
     </div>
-    <span class="pill" id="ver-pill">v1.2.0-cpp</span>
+    <span class="pill" id="ver-pill">v0.2.1</span>
   </div>
 
   <div class="body">

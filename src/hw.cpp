@@ -998,6 +998,35 @@ json gpus_to_json(const std::vector<GpuInfo>& gpus) {
     return arr;
 }
 
+json summarize_gpus_json(const std::vector<GpuInfo>& gpus) {
+    std::vector<const GpuInfo*> discrete;
+    for (const auto& g : gpus) {
+        if (g.vram_total_mb >= 1024) discrete.push_back(&g);
+    }
+    std::vector<const GpuInfo*> compute = discrete;
+    if (compute.empty()) {
+        for (const auto& g : gpus) {
+            if (g.vram_total_mb > 0) compute.push_back(&g);
+        }
+    }
+    uint64_t total_mb = 0;
+    uint64_t free_mb = 0;
+    uint64_t used_mb = 0;
+    for (const auto* g : compute) {
+        const uint64_t avail = g->vram_free_mb > 0 ? g->vram_free_mb : g->vram_total_mb;
+        total_mb += g->vram_total_mb;
+        free_mb += avail;
+        used_mb += (g->vram_total_mb >= avail) ? (g->vram_total_mb - avail) : 0;
+    }
+    return json{
+        {"gpu_count", compute.size()},
+        {"multi_gpu", compute.size() > 1},
+        {"vram_total_mb", total_mb},
+        {"vram_free_mb", free_mb},
+        {"vram_used_mb", used_mb}
+    };
+}
+
 } // namespace
 
 SystemInfo detect_system(bool force_refresh) {
@@ -1032,6 +1061,7 @@ SystemInfo detect_system(bool force_refresh) {
 }
 
 json system_info_to_json(const SystemInfo& info) {
+    const json gsum = summarize_gpus_json(info.gpus);
     return json{
         {"os_name", info.os_name},
         {"cpu_name", info.cpu_name},
@@ -1040,6 +1070,11 @@ json system_info_to_json(const SystemInfo& info) {
         {"ram_total_mb", info.ram_total_mb},
         {"ram_avail_mb", info.ram_avail_mb},
         {"recommended_backend", info.recommended_backend},
+        {"gpu_count", gsum["gpu_count"]},
+        {"multi_gpu", gsum["multi_gpu"]},
+        {"vram_total_mb", gsum["vram_total_mb"]},
+        {"vram_free_mb", gsum["vram_free_mb"]},
+        {"vram_used_mb", gsum["vram_used_mb"]},
         {"gpus", gpus_to_json(info.gpus)}
     };
 }
@@ -1086,6 +1121,7 @@ json live_performance_snapshot() {
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
 
+    const json gsum = summarize_gpus_json(live_gpus);
     return json{
         {"timestamp_ms", now_ms},
         {"os_name", sys.os_name},
@@ -1099,6 +1135,11 @@ json live_performance_snapshot() {
         {"ram_percent", ram_percent},
         {"process_rss_mb", query_process_rss_mb()},
         {"recommended_backend", sys.recommended_backend},
+        {"gpu_count", gsum["gpu_count"]},
+        {"multi_gpu", gsum["multi_gpu"]},
+        {"vram_total_mb", gsum["vram_total_mb"]},
+        {"vram_free_mb", gsum["vram_free_mb"]},
+        {"vram_used_mb", gsum["vram_used_mb"]},
         {"gpus", gpus_to_json(live_gpus)}
     };
 }

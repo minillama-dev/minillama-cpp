@@ -1950,6 +1950,17 @@ bool EngineManager::load_model(const std::string& model_name,
     else if (profile == "ram_safe") kv_cache = "q4_0";
 
     std::vector<std::string> perf_flags = {"--cache-type-k", kv_cache, "--cache-type-v", kv_cache, "--metrics"};
+    {
+        const auto hw_sys = hw::detect_system(false);
+        size_t compute_gpus = 0;
+        for (const auto& g : hw_sys.gpus) {
+            if (g.vram_total_mb >= 1024) ++compute_gpus;
+        }
+        if (compute_gpus > 1 && extra_args.find("--split-mode") == std::string::npos) {
+            perf_flags.push_back("--split-mode");
+            perf_flags.push_back("layer");
+        }
+    }
     if (profile == "ram_safe") {
         perf_flags.push_back("--no-kv-offload");
     }

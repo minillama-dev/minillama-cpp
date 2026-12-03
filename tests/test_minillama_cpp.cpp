@@ -219,6 +219,7 @@ static void test_hw_sha256_and_live_http_server() {
     const std::vector<std::string> required_get_routes = {
         "/healthz",
         "/api/app/ui-version",
+        "/api/app/update-status",
         "/api/status",
         "/api/ps",
         "/api/hw",
@@ -287,6 +288,27 @@ static void test_hw_sha256_and_live_http_server() {
     auto j_media = json::parse(r_media.body, nullptr, false);
     CHECK(j_media.is_object() && j_media.value("ok", false) && j_media.contains("models") && j_media.contains("samplers"),
           "/api/media/models returns full media_models_payload_json schema");
+
+    auto r_hw = minillama::net::http_get(base + "/api/hw");
+    auto j_hw = json::parse(r_hw.body, nullptr, false);
+    CHECK(j_hw.is_object() && j_hw.contains("gpu_count") && j_hw.contains("multi_gpu") &&
+              j_hw.contains("vram_total_mb") && j_hw.contains("gpus"),
+          "/api/hw exposes multi-GPU summary fields");
+
+    auto r_recs = minillama::net::http_get(base + "/api/recommendations");
+    auto j_recs = json::parse(r_recs.body, nullptr, false);
+    CHECK(j_recs.is_object() && j_recs.value("ok", false) && j_recs.contains("hardware") &&
+              j_recs["hardware"].contains("gpu_count") && j_recs["hardware"].contains("multi_gpu") &&
+              j_recs["hardware"].contains("llm_budget_gb") && j_recs["hardware"].contains("media_budget_gb") &&
+              j_recs["hardware"].contains("gpus"),
+          "/api/recommendations exposes multi-GPU hardware & separate LLM/media budgets");
+
+    auto r_upd = minillama::net::http_get(base + "/api/app/update-status");
+    auto j_upd = json::parse(r_upd.body, nullptr, false);
+    CHECK(j_upd.is_object() && j_upd.value("runtime", "") == "cpp" &&
+              j_upd.value("current_version", "") == "0.2.1" &&
+              j_upd.contains("include_beta") && j_upd.contains("auto_update"),
+          "/api/app/update-status reports cpp 0.2.1 and opt-in beta config");
 
     srv.stop();
 }
