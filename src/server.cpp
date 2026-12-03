@@ -977,13 +977,13 @@ std::string expected_cpp_asset_name() {
 #if defined(__aarch64__) || defined(__arm64__)
     return "minillama-macos-arm64";
 #else
-    return "minillama-macos-x64";
+    return "minillama-macos-x86_64";
 #endif
 #else
 #if defined(__aarch64__) || defined(__arm64__)
     return "minillama-linux-arm64";
 #else
-    return "minillama-linux-x64";
+    return "minillama-linux-x86_64";
 #endif
 #endif
 }
