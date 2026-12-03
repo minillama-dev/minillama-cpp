@@ -152,10 +152,14 @@ void print_help() {
         << "Usage:\n"
         << "  minillama <command> [options]\n\n"
         << "Commands:\n"
-        << "  daemon [--host 0.0.0.0] [--port 11434] [--tray]\n"
-        << "      Start the native multi-threaded HTTP daemon (optionally with Win32 tray icon)\n\n"
+        << "  daemon [--host 0.0.0.0] [--port 11434] [--tray] [--background]\n"
+        << "      Start the native multi-threaded HTTP daemon (with tray or hidden in background)\n\n"
         << "  app [--port 11434] [--host 0.0.0.0]\n"
-        << "      Start daemon in background, open web dashboard in browser, and run tray icon\n\n"
+        << "      Start background daemon + system tray and open the native MiniLlama Desktop App\n\n"
+        << "  autostart [on|off|status]\n"
+        << "      Enable, disable, or check automatic background startup on login\n\n"
+        << "  kill [--port 11434]\n"
+        << "      Stop the running background MiniLlama daemon and system tray\n\n"
         << "  list\n"
         << "      List local GGUF LLM models and Stable Diffusion checkpoints\n\n"
         << "  hw\n"
@@ -188,6 +192,7 @@ int cmd_daemon(const std::vector<std::string>& args) {
     std::string host = default_host_from_config();
     int port = default_port_from_config();
     bool use_tray = false;
+    bool background = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--host" && i + 1 < args.size()) {
@@ -201,6 +206,15 @@ int cmd_daemon(const std::vector<std::string>& args) {
             }
         } else if (args[i] == "--tray") {
             use_tray = true;
+        } else if (args[i] == "--background" || args[i] == "--bg") {
+            background = true;
+        }
+    }
+
+    if (background) {
+        if (tray::launch_desktop_app_host(port, true)) {
+            std::cout << "MiniLlama background daemon + tray started on http://127.0.0.1:" << port << "/\n";
+            return 0;
         }
     }
 
@@ -238,6 +252,7 @@ int cmd_daemon(const std::vector<std::string>& args) {
 int cmd_app(const std::vector<std::string>& args) {
     std::string host = default_host_from_config();
     int port = default_port_from_config();
+    bool foreground = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--host" && i + 1 < args.size()) {
@@ -249,6 +264,23 @@ int cmd_app(const std::vector<std::string>& args) {
                 std::cerr << "Invalid --port value\n";
                 return 1;
             }
+        } else if (args[i] == "--foreground" || args[i] == "--fg") {
+            foreground = true;
+        }
+    }
+
+    // Prefer the dedicated windowless Desktop App + System Tray host (minillama-app.exe on Windows)
+    if (!foreground && tray::launch_desktop_app_host(port, false)) {
+        std::cout << "MiniLlama Desktop App + System Tray running on http://127.0.0.1:" << port << "/\n";
+        return 0;
+    }
+
+    // Check if daemon is already listening on this port; if so, just open the app UI
+    {
+        net::HttpResponse hr = net::http_get("http://127.0.0.1:" + std::to_string(port) + "/healthz", {}, 800);
+        if (hr.status == 200) {
+            tray::open_dashboard_in_app(port);
+            return 0;
         }
     }
 
@@ -264,7 +296,7 @@ int cmd_app(const std::vector<std::string>& args) {
 
     std::cout << "MiniLlama C++ " << config::kVersion
               << " running at http://127.0.0.1:" << port << "/\n";
-    tray::open_dashboard_in_browser(port);
+    tray::open_dashboard_in_app(port);
 
     const int rc = tray::run_tray_loop(port, [&]() {
         svr.stop();
@@ -275,6 +307,46 @@ int cmd_app(const std::vector<std::string>& args) {
     mgr.stop();
     clear_shutdown_handlers();
     return rc;
+}
+
+int cmd_autostart(const std::vector<std::string>& args) {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "on" || sub == "enable") {
+        if (!tray::set_autostart(true)) {
+            std::cerr << "Failed to enable MiniLlama login autostart.\n";
+            return 1;
+        }
+        std::cout << "Autostart enabled (MiniLlama will start automatically in the background at login).\n";
+        return 0;
+    }
+    if (sub == "off" || sub == "disable") {
+        if (!tray::set_autostart(false)) {
+            std::cerr << "Failed to disable MiniLlama login autostart.\n";
+            return 1;
+        }
+        std::cout << "Autostart disabled.\n";
+        return 0;
+    }
+    if (sub == "status") {
+        std::cout << "Autostart: " << (tray::is_autostart_enabled() ? "enabled" : "disabled") << "\n";
+        return 0;
+    }
+    std::cerr << "Usage: minillama autostart on|off|status\n";
+    return 1;
+}
+
+int cmd_kill(const std::vector<std::string>& args) {
+    int port = default_port_from_config();
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--port" && i + 1 < args.size()) {
+            try { port = std::stoi(args[++i]); } catch (...) {}
+        }
+    }
+    bool stopped = tray::stop_desktop_app_host(port);
+    auto hr = net::http_post_json("http://127.0.0.1:" + std::to_string(port) + "/api/shutdown", json::object(), {}, 2000);
+    if (hr.status == 200) stopped = true;
+    std::cout << (stopped ? "MiniLlama background daemon stopped.\n" : "No running MiniLlama daemon found.\n");
+    return 0;
 }
 
 int cmd_list() {
@@ -783,8 +855,7 @@ int cmd_comfy(const std::vector<std::string>& args) {
 
 int run_cli(int argc, char** argv) {
     if (argc < 2) {
-        print_help();
-        return 0;
+        return cmd_app({});
     }
 
     const std::string cmd = argv[1];
@@ -806,6 +877,12 @@ int run_cli(int argc, char** argv) {
     }
     if (cmd == "app") {
         return cmd_app(rest);
+    }
+    if (cmd == "autostart") {
+        return cmd_autostart(rest);
+    }
+    if (cmd == "kill") {
+        return cmd_kill(rest);
     }
     if (cmd == "list" || cmd == "ls") {
         return cmd_list();

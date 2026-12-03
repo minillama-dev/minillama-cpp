@@ -394,7 +394,7 @@ bool utf8_to_wide_strict(std::string_view utf8, std::wstring& out) {
     return written == needed;
 }
 
-std::wstring format_size_human(uint64_t bytes) {
+[[maybe_unused]] std::wstring format_size_human(uint64_t bytes) {
     wchar_t buf[64] = {};
     if (bytes >= 1024ull * 1024ull) {
         double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -965,13 +965,86 @@ bool create_shortcut(const std::wstring& lnk_path,
     return true;
 }
 
+bool set_windows_autostart(const std::wstring& install_dir, bool enable) {
+    // Clean up any legacy Startup folder shortcut to avoid duplicate launches
+    wchar_t appdata[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata))) {
+        std::wstring legacy = join_path(appdata, L"Microsoft\\Windows\\Start Menu\\Programs\\Startup\\MiniLlama.lnk");
+        DeleteFileW(legacy.c_str());
+    }
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool ok = false;
+    if (enable) {
+        const std::wstring app_exe = join_path(install_dir, L"minillama-app.exe");
+        const bool has_app = (GetFileAttributesW(app_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        const std::wstring cmd = has_app
+            ? (L"\"" + app_exe + L"\" --daemon")
+            : (L"\"" + join_path(install_dir, L"minillama.exe") + L"\" daemon --tray");
+        const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        ok = (RegSetValueExW(hkey, L"MiniLlama", 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS);
+    } else {
+        LONG rc = RegDeleteValueW(hkey, L"MiniLlama");
+        ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+    }
+    RegCloseKey(hkey);
+    return ok;
+}
+
+void stop_running_minillama(const std::wstring& install_dir) {
+    const std::wstring app_exe = join_path(install_dir, L"minillama-app.exe");
+    if (GetFileAttributesW(app_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring cmd = L"\"" + app_exe + L"\" --quit";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(app_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, install_dir.c_str(), &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 2500);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            Sleep(250);
+        }
+    }
+}
+
+void launch_minillama_desktop(const std::wstring& install_dir, bool daemon_only) {
+    const std::wstring app_exe = join_path(install_dir, L"minillama-app.exe");
+    const bool has_app = (GetFileAttributesW(app_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const std::wstring exe = has_app ? app_exe : join_path(install_dir, L"minillama.exe");
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (has_app) {
+        if (daemon_only) cmd += L" --daemon";
+    } else {
+        cmd += daemon_only ? L" daemon --tray" : L" app";
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = daemon_only ? SW_HIDE : SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | (has_app ? 0 : (daemon_only ? CREATE_NO_WINDOW : 0));
+    if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                       flags, nullptr, install_dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 bool create_all_shortcuts(const std::wstring& install_dir, std::wstring& err) {
     HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const bool did_init = SUCCEEDED(co_hr);
 
-    const std::wstring target_exe = join_path(install_dir, L"minillama.exe");
-    const std::wstring args = L"app";
-    const std::wstring desc = L"MiniLlama — Local AI Model Runner";
+    const std::wstring app_exe = join_path(install_dir, L"minillama-app.exe");
+    const bool has_app = (GetFileAttributesW(app_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const std::wstring target_exe = has_app ? app_exe : join_path(install_dir, L"minillama.exe");
+    const std::wstring args = has_app ? L"" : L"app";
+    const std::wstring desc = L"MiniLlama — Local AI Desktop App";
 
     bool ok = true;
     const std::wstring start_menu_lnk = get_start_menu_shortcut_path();
@@ -1105,6 +1178,7 @@ struct InstallerOptions {
     bool silent = false;
     bool add_to_path = true;
     bool create_shortcuts = true;
+    bool autostart = true;
     bool install_engine = true;
     bool install_comfy = true;
     bool uninstall = false;
@@ -1131,6 +1205,8 @@ bool parse_cli_args(InstallerOptions& opts, std::wstring& err) {
             opts.add_to_path = false;
         } else if (lower == L"/no-shortcut" || lower == L"--no-shortcut") {
             opts.create_shortcuts = false;
+        } else if (lower == L"/no-autostart" || lower == L"--no-autostart") {
+            opts.autostart = false;
         } else if (lower == L"/no-engine" || lower == L"--no-engine") {
             opts.install_engine = false;
         } else if (lower == L"/no-comfy" || lower == L"--no-comfy" || lower == L"/no-comfyui" || lower == L"--no-comfyui") {
@@ -1220,9 +1296,11 @@ int run_uninstall(const InstallerOptions& opts,
         log.info(L"Uninstalling MiniLlama from: " + install_dir);
     }
 
+    stop_running_minillama(install_dir);
+    set_windows_autostart(install_dir, false);
     remove_all_shortcuts();
     if (opts.silent) {
-        log.info(L"  Removed Start Menu and Desktop shortcuts.");
+        log.info(L"  Stopped MiniLlama and removed autostart, Start Menu, and Desktop shortcuts.");
     }
 
     std::wstring err;
@@ -1507,7 +1585,10 @@ void run_gui_install_worker(GuiState* st) {
     const bool do_comfy     = st->modules[2].checked;
     const bool do_path      = st->modules[3].checked;
     const bool do_shortcuts = st->modules[4].checked;
+    const bool do_autostart = (st->modules.size() > 5) ? st->modules[5].checked : true;
     const std::wstring install_dir = st->install_dir;
+
+    stop_running_minillama(install_dir);
 
     gui_set_progress(st, 8, L"Extracting MiniLlama core & dashboard assets...");
     gui_append_log(st, L"Installing MiniLlama v" + std::wstring(kAppVersion) + L" -> " + install_dir);
@@ -1580,8 +1661,17 @@ void run_gui_install_worker(GuiState* st) {
         }
     }
 
+    if (do_autostart) {
+        gui_set_progress(st, 95, L"Enabling login autostart & starting background tray...");
+        if (set_windows_autostart(install_dir, true)) {
+            gui_append_log(st, L"[OK] Enabled automatic login startup (background daemon + system tray)");
+        }
+    }
+    launch_minillama_desktop(install_dir, true);
+    gui_append_log(st, L"[OK] MiniLlama background daemon & system tray started");
+
     gui_set_progress(st, 100, L"MiniLlama installed successfully!");
-    gui_append_log(st, L"All done! Run `minillama` in any terminal or click Launch MiniLlama.");
+    gui_append_log(st, L"All done! Click Launch MiniLlama or click the system tray icon anytime.");
     PostMessageW(st->hwnd, WM_APP_DONE, 1, 0);
 }
 
@@ -1985,9 +2075,7 @@ LRESULT CALLBACK installer_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (id == kIdBtnInstall) {
                 if (st->finished && st->succeeded) {
-                    const std::wstring exe_path = join_path(st->install_dir, L"minillama.exe");
-                    ShellExecuteW(nullptr, L"open", exe_path.c_str(), L"app",
-                                  st->install_dir.c_str(), SW_SHOWNORMAL);
+                    launch_minillama_desktop(st->install_dir, false);
                     DestroyWindow(hwnd);
                     return 0;
                 }
@@ -2106,11 +2194,12 @@ int run_gui_installer(const InstallerOptions& opts,
     if (st.dpi < 96) st.dpi = 96;
 
     st.modules = {
-        {L"MiniLlama Core (Daemon, Dashboard & `minillama` CLI)", L"Native C++20 engine, OpenAI API, LAN sync & FP8/FP4 converter", L"Required", 5, true, true, {}},
+        {L"MiniLlama Core (Desktop App, Daemon & `minillama` CLI)", L"Native C++20 engine, dark WebView2 Desktop App, system tray & API", L"Required", 5, true, true, {}},
         {L"Local LLM Engine (llama.cpp)", L"Auto-detects NVIDIA CUDA, Vulkan GPU, or CPU build", L"~180 MB", 180, false, opts.install_engine, {}},
         {L"ComfyUI Media Studio + Embedded Python 3.11", L"Portable Python 3.11 & ComfyUI for Image, Video & Music", L"~4.5 GB", 4600, false, opts.install_comfy, {}},
         {L"Add `minillama` Command to User PATH", L"Run `minillama` directly from PowerShell, CMD, or Terminal", L"PATH", 0, false, opts.add_to_path, {}},
-        {L"Create Start Menu & Desktop Shortcuts", L"One-click launch for MiniLlama Dashboard & System Tray", L"Shortcuts", 0, false, opts.create_shortcuts, {}},
+        {L"Create Start Menu & Desktop Shortcuts", L"One-click launch for MiniLlama Desktop App", L"Shortcuts", 0, false, opts.create_shortcuts, {}},
+        {L"Start Automatically at Login (Background Tray)", L"Runs daemon & system tray continuously in the background", L"Autostart", 0, false, opts.autostart, {}},
     };
 
     const wchar_t* cls_name = L"MiniLlamaSetupWindowClass";
@@ -2120,12 +2209,12 @@ int run_gui_installer(const InstallerOptions& opts,
     wc.lpfnWndProc = installer_wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-    wc.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
     wc.lpszClassName = cls_name;
     RegisterClassExW(&wc);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, sx(st, 660), sx(st, 550)};
+    RECT wr{0, 0, sx(st, 660), sx(st, 604)};
     AdjustWindowRectEx(&wr, style, FALSE, 0);
     const int win_w = wr.right - wr.left;
     const int win_h = wr.bottom - wr.top;
@@ -2197,6 +2286,8 @@ int run_install(const InstallerOptions& opts,
 
     log.info(L"Installing MiniLlama v" + std::wstring(kAppVersion) +
              L" to: " + install_dir);
+
+    stop_running_minillama(install_dir);
 
     // 1. Extract embedded files + copy Uninstall-MiniLlama.exe
     if (!extract_archive(self_file.get(), archive, install_dir, self_path, log, opts.silent, err)) {
@@ -2291,6 +2382,16 @@ int run_install(const InstallerOptions& opts,
         run_post_cli(L"comfy install", L"ComfyUI Media Studio setup");
     }
 
+    if (opts.autostart) {
+        if (set_windows_autostart(install_dir, true) && opts.silent) {
+            log.info(L"  Enabled automatic startup on Windows login.");
+        }
+    }
+    launch_minillama_desktop(install_dir, true);
+    if (opts.silent) {
+        log.info(L"  Started MiniLlama background daemon and system tray.");
+    }
+
     if (opts.silent) {
         log.info(L"MiniLlama v" + std::wstring(kAppVersion) + L" installed successfully!");
         return 0;
@@ -2299,7 +2400,7 @@ int run_install(const InstallerOptions& opts,
     std::wstring done_msg =
         L"MiniLlama v" + std::wstring(kAppVersion) + L" has been installed successfully!\n\n"
         L"Install folder:\n  " + install_dir + L"\n\n"
-        L"Launch MiniLlama now?";
+        L"Launch MiniLlama Desktop App now?";
 
     int launch = MessageBoxW(
         nullptr,
@@ -2308,14 +2409,7 @@ int run_install(const InstallerOptions& opts,
         MB_YESNO | MB_ICONINFORMATION);
 
     if (launch == IDYES) {
-        const std::wstring exe_path = join_path(install_dir, L"minillama.exe");
-        ShellExecuteW(
-            nullptr,
-            L"open",
-            exe_path.c_str(),
-            L"app",
-            install_dir.c_str(),
-            SW_SHOWNORMAL);
+        launch_minillama_desktop(install_dir, false);
     }
 
     return 0;

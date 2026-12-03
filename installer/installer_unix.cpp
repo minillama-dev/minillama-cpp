@@ -544,9 +544,7 @@ void create_desktop_launcher(const fs::path& install_dir, const fs::path& bin_pa
             std::ofstream sh(launch_sh, std::ios::trunc);
             sh << "#!/bin/sh\n"
                << "BIN=" << shell_quote(bin_path.string()) << "\n"
-               << "\"$BIN\" start >/dev/null 2>&1 &\n"
-               << "sleep 1\n"
-               << "xdg-open http://127.0.0.1:11434/ >/dev/null 2>&1 &\n";
+               << "exec \"$BIN\" app\n";
         }
         chmod(launch_sh.c_str(), 0755);
 
@@ -576,6 +574,8 @@ void write_uninstaller_script(const fs::path& install_dir, InstallerState& st, b
     sh << "#!/bin/sh\n"
        << "set -e\n"
        << "echo \"Uninstalling MiniLlama from " << install_dir.string() << "...\"\n"
+       << shell_quote((install_dir / "minillama").string()) << " autostart off 2>/dev/null || true\n"
+       << shell_quote((install_dir / "minillama").string()) << " kill 2>/dev/null || true\n"
        << "rm -f \"$HOME/.local/bin/minillama\"\n"
        << "rm -f /usr/local/bin/minillama 2>/dev/null || true\n"
        << "rm -rf \"$HOME/Applications/MiniLlama.app\"\n"
@@ -668,6 +668,10 @@ void perform_installation(const fs::path& self_exe,
             log_line(st, "  Note: ComfyUI setup returned code " + std::to_string(rc_cmf) + " (retry anytime via 'minillama comfy install').", echo_stdout);
         }
     }
+
+    set_progress(st, 95, "Enabling background autostart & launching daemon...", echo_stdout);
+    run_streaming_command(shell_quote(extracted_bin.string()) + " autostart on", st, echo_stdout);
+    spawn_detached({extracted_bin.string(), "daemon", "--background"});
 
     {
         std::lock_guard<std::mutex> lk(st.mu);
@@ -858,7 +862,7 @@ constexpr const char* kInstallerHtml = R"HTML(<!doctype html>
             <input type="checkbox" checked disabled>
             <div class="mod-info">
               <strong>MiniLlama Core &amp; Studio Dashboard</strong>
-              <span>Native C++20 daemon, CLI, and ChatGPT/Gemini-style web UI</span>
+              <span>Native C++20 daemon, CLI, and modern dark studio web UI</span>
             </div>
             <span class="mod-sz">Required</span>
           </label>

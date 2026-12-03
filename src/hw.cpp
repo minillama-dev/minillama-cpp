@@ -978,13 +978,19 @@ json gpus_to_json(const std::vector<GpuInfo>& gpus) {
     for (size_t i = 0; i < gpus.size(); ++i) {
         const auto& g = gpus[i];
         uint64_t used_mb = (g.vram_total_mb >= g.vram_free_mb) ? (g.vram_total_mb - g.vram_free_mb) : 0;
+        std::string backend = (g.vendor == "nvidia") ? "cuda" : (g.vendor == "apple" ? "metal" : "vulkan");
         arr.push_back(json{
             {"index", i},
             {"name", g.name},
             {"vendor", g.vendor},
+            {"backend", backend},
             {"vram_total_mb", g.vram_total_mb},
             {"vram_free_mb", g.vram_free_mb},
             {"vram_used_mb", used_mb},
+            {"total_mb", g.vram_total_mb},
+            {"free_mb", g.vram_free_mb},
+            {"used_mb", used_mb},
+            {"vram_mb", g.vram_total_mb},
             {"vendor_id", g.vendor_id},
             {"device_id", g.device_id}
         });

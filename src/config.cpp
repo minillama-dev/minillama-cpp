@@ -236,9 +236,14 @@ std::optional<fs::path> search_upward_for_repo(const fs::path& start) {
         cur = start;
     }
     for (int depth = 0; depth < 12; ++depth) {
-        fs::path marker = cur / "minillama" / "assets" / "dashboard.html";
+        fs::path marker_cpp = cur / "assets" / "dashboard.html";
         ec.clear();
-        if (fs::is_regular_file(marker, ec)) {
+        if (fs::is_regular_file(marker_cpp, ec)) {
+            return cur;
+        }
+        fs::path marker_py = cur / "minillama" / "assets" / "dashboard.html";
+        ec.clear();
+        if (fs::is_regular_file(marker_py, ec)) {
             return cur;
         }
         fs::path parent = cur.parent_path();
@@ -464,10 +469,28 @@ fs::path repo_root_dir() {
 }
 
 fs::path assets_dir() {
-    fs::path repo_assets = repo_root_dir() / "minillama" / "assets";
     std::error_code ec;
-    if (fs::is_directory(repo_assets, ec)) {
-        return repo_assets;
+    std::vector<fs::path> candidates = {
+        exe_dir() / "assets",
+        repo_root_dir() / "assets",
+        repo_root_dir() / "minillama" / "assets",
+    };
+#ifdef _WIN32
+    if (auto local_app = get_env_path(L"LOCALAPPDATA")) {
+        candidates.push_back(*local_app / "Programs" / "MiniLlama" / "assets");
+    }
+#endif
+    for (const auto& c : candidates) {
+        ec.clear();
+        if (fs::is_regular_file(c / "dashboard.html", ec)) {
+            return c;
+        }
+    }
+    for (const auto& c : candidates) {
+        ec.clear();
+        if (fs::is_directory(c, ec)) {
+            return c;
+        }
     }
     return exe_dir() / "assets";
 }

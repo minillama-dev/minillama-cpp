@@ -30,9 +30,18 @@ set(MINILLAMA_LIB_SOURCES
     src/cli.cpp
 )
 
+if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/dashboard.html")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/assets/dashboard.html" MINILLAMA_DASHBOARD_HEX HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," MINILLAMA_DASHBOARD_BYTE_LIST "${MINILLAMA_DASHBOARD_HEX}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/embedded_dashboard.hpp"
+        "#pragma once\nstatic constexpr unsigned char kEmbeddedDashboardBytes[] = { ${MINILLAMA_DASHBOARD_BYTE_LIST} 0x00 };\n")
+    add_compile_definitions(MINILLAMA_HAS_EMBEDDED_DASHBOARD=1)
+endif()
+
 add_library(minillama_core STATIC ${MINILLAMA_LIB_SOURCES})
 target_include_directories(minillama_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_include_directories(minillama_core SYSTEM PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty
@@ -75,6 +84,21 @@ add_executable(minillama src/main.cpp ${MINILLAMA_ICON_RC})
 target_link_libraries(minillama PRIVATE minillama_core)
 if (MINGW)
     target_link_options(minillama PRIVATE -static-libgcc -static-libstdc++ -static -lpthread)
+endif()
+
+if (WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/desktop_app_win.cpp")
+    add_executable(minillama-app WIN32 src/desktop_app_win.cpp ${MINILLAMA_ICON_RC})
+    target_compile_definitions(minillama-app PRIVATE UNICODE _UNICODE)
+    target_link_libraries(minillama-app PRIVATE ole32 shell32 advapi32 user32 gdi32 dwmapi winhttp)
+    if (MSVC)
+        target_compile_options(minillama-app PRIVATE /O2 /W4)
+        target_link_options(minillama-app PRIVATE /ENTRY:wWinMainCRTStartup)
+    else()
+        target_compile_options(minillama-app PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+        if (MINGW)
+            target_link_options(minillama-app PRIVATE -municode -static-libgcc -static-libstdc++ -static -lpthread)
+        endif()
+    endif()
 endif()
 
 add_executable(test_minillama_cpp tests/test_minillama_cpp.cpp)

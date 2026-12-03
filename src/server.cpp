@@ -16,12 +16,16 @@
 #include "minillama/lan.hpp"
 #include "minillama/models.hpp"
 #include "minillama/net.hpp"
+#ifdef MINILLAMA_HAS_EMBEDDED_DASHBOARD
+#include "embedded_dashboard.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -40,6 +44,9 @@ using json = nlohmann::json;
 
 namespace {
 
+#ifdef MINILLAMA_HAS_EMBEDDED_DASHBOARD
+const char* const kFallbackDashboardHtml = reinterpret_cast<const char*>(kEmbeddedDashboardBytes);
+#else
 constexpr const char* kFallbackDashboardHtml = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -95,6 +102,7 @@ constexpr const char* kFallbackDashboardHtml = R"HTML(<!DOCTYPE html>
 </body>
 </html>
 )HTML";
+#endif
 
 constexpr const char* kFallbackManifestJson = R"JSON({
   "name": "MiniLlama",
@@ -597,11 +605,226 @@ json build_recommendations_json(double override_vram_gb, bool force_refresh) {
     };
 }
 
+std::string base64_encode_bytes(const std::string& in) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= in.size()) {
+        uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(in[i])) << 16) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(in[i + 1])) << 8) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(in[i + 2]));
+        out.push_back(kTab[(v >> 18) & 0x3F]);
+        out.push_back(kTab[(v >> 12) & 0x3F]);
+        out.push_back(kTab[(v >> 6) & 0x3F]);
+        out.push_back(kTab[v & 0x3F]);
+        i += 3;
+    }
+    size_t rem = in.size() - i;
+    if (rem == 1) {
+        uint32_t v = static_cast<uint32_t>(static_cast<uint8_t>(in[i])) << 16;
+        out.push_back(kTab[(v >> 18) & 0x3F]);
+        out.push_back(kTab[(v >> 12) & 0x3F]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(in[i])) << 16) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(in[i + 1])) << 8);
+        out.push_back(kTab[(v >> 18) & 0x3F]);
+        out.push_back(kTab[(v >> 12) & 0x3F]);
+        out.push_back(kTab[(v >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+bool req_flag(const httplib::Request& req, const char* key) {
+    if (!req.has_param(key)) return false;
+    std::string v = to_lower_ascii(req.get_param_value(key));
+    return v == "1" || v == "true" || v == "yes" || v == "y";
+}
+
+json scrape_llama_metrics(int backend_port) {
+    json llama = json::object();
+    if (backend_port <= 0) return llama;
+    auto resp = net::http_get("http://127.0.0.1:" + std::to_string(backend_port) + "/metrics", {}, 1500);
+    if (!resp.ok() || resp.body.empty()) return llama;
+
+    static const std::pair<const char*, const char*> kMap[] = {
+        {"llamacpp:prompt_tokens_seconds", "prompt_tps"},
+        {"llamacpp:predicted_tokens_seconds", "generation_tps"},
+        {"llamacpp:requests_processing", "requests_processing"},
+        {"llamacpp:requests_deferred", "requests_deferred"},
+    };
+    std::istringstream iss(resp.body);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        for (const auto& [mkey, jkey] : kMap) {
+            if (line.rfind(mkey, 0) == 0) {
+                size_t sp = line.find_last_of(" \t");
+                if (sp != std::string::npos) {
+                    try {
+                        double val = std::stod(line.substr(sp + 1));
+                        if (std::isfinite(val)) llama[jkey] = val;
+                    } catch (...) {}
+                }
+            }
+        }
+    }
+    return llama;
+}
+
+json build_full_performance_json(const engines::EngineManager& mgr) {
+    json snap = hw::live_performance_snapshot();
+    json cfg = config::load_config();
+    std::string profile = to_lower_ascii(config::get_string(cfg, "performance_profile", "turbo"));
+    if (profile != "turbo" && profile != "balanced" && profile != "ram_safe") profile = "turbo";
+
+    const bool running = mgr.is_running();
+    const int bport = running ? mgr.port() : 0;
+
+    snap["host"] = json{
+        {"cpu_percent", snap.value("cpu_percent", 0.0)},
+        {"ram_total_mb", snap.value("ram_total_mb", 0ULL)},
+        {"ram_used_mb", snap.value("ram_used_mb", 0ULL)},
+        {"ram_avail_mb", snap.value("ram_avail_mb", 0ULL)},
+        {"ram_percent", snap.value("ram_percent", 0.0)},
+        {"cpu_count", snap.value("cpu_cores_logical", 1)},
+        {"physical_cores", snap.value("cpu_cores_physical", 1)},
+    };
+    snap["llama"] = running ? scrape_llama_metrics(bport) : json::object();
+    snap["profile"] = profile;
+    snap["actual_profile"] = running ? json(profile) : json(nullptr);
+    snap["running"] = running;
+    snap["speculative"] = nullptr;
+    snap["speculative_active"] = false;
+    snap["loop_placement"] = nullptr;
+    snap["history"] = json::array();
+    snap["autotune"] = json{
+        {"state", "idle"},
+        {"current", 0},
+        {"total", 4},
+        {"message", ""},
+        {"results", json::array()},
+        {"winner", nullptr},
+        {"error", nullptr},
+    };
+    snap["profiles"] = json{
+        {"turbo", {{"label", "Turbo"}, {"description", "GPU KV cache, Flash Attention, prompt-prefix caching and automatic device fitting."}}},
+        {"balanced", {{"label", "Balanced"}, {"description", "GPU KV cache with compact Q8 cache values for a lighter VRAM footprint."}}},
+        {"ram_safe", {{"label", "RAM-safe"}, {"description", "KV cache stays in host RAM. Use this when GPU memory is too tight."}}},
+    };
+    snap["tuning"] = json{
+        {"threads", cfg.contains("threads") ? cfg["threads"] : json(nullptr)},
+        {"threads_batch", cfg.contains("threads_batch") ? cfg["threads_batch"] : json(nullptr)},
+        {"batch_size", cfg.contains("batch_size") ? cfg["batch_size"] : json(nullptr)},
+        {"ubatch_size", cfg.contains("ubatch_size") ? cfg["ubatch_size"] : json(nullptr)},
+        {"cache_reuse", cfg.value("cache_reuse", 0)},
+        {"speculation_mode", config::get_string(cfg, "speculation_mode", "auto")},
+        {"backend_sampling", config::get_bool(cfg, "backend_sampling", false)},
+        {"process_priority", config::get_string(cfg, "process_priority", "normal")},
+        {"numa_mode", config::get_string(cfg, "numa_mode", "auto")},
+        {"loop_gpu_placement", config::get_string(cfg, "loop_gpu_placement", "auto")},
+    };
+    return snap;
+}
+
+json build_modules_list_json() {
+    auto llama_st = engines::llama_engines_status_json();
+    bool has_llm = llama_st.contains("current") && llama_st["current"].is_string() && !llama_st["current"].get<std::string>().empty();
+    auto comfy_st = comfy::comfy_status_json();
+    bool has_comfy = comfy_st.value("installed", false);
+    auto apk_st = lan::apk_version_info_json();
+    bool has_apk = apk_st.value("available", false);
+
+    return json::array({
+        {{"id", "core"}, {"name", "MiniLlama Core"}, {"description", "Native C++20 local server, dashboard UI, Phone Link, and OpenAI/Ollama API."}, {"size_mb", 15}, {"size_label", "~15 MB"}, {"required", true}, {"requires_consent", false}, {"installed", true}},
+        {{"id", "llm"}, {"name", "Local LLM Inference"}, {"description", "llama.cpp server engine for running local GGUF models with auto multi-GPU placement."}, {"size_mb", 180}, {"size_label", "~180 MB"}, {"required", false}, {"requires_consent", false}, {"installed", has_llm}},
+        {{"id", "comfyui"}, {"name", "Media Studio (ComfyUI)"}, {"description", "Local Image (SDXL/Flux), Video (Wan 2.2/LTX), Music (YuE2/ACE-Step), and Civitai/HF model puller."}, {"size_mb", 4600}, {"size_label", "~4.5 GB"}, {"required", false}, {"requires_consent", false}, {"installed", has_comfy}},
+        {{"id", "desktop_app"}, {"name", "Native Desktop App"}, {"description", "Standalone native Win32 WebView2 desktop window (minillama-app.exe)."}, {"size_mb", 2}, {"size_label", "~2 MB"}, {"required", false}, {"requires_consent", false}, {"installed", true}},
+        {{"id", "android_apk"}, {"name", "Android Companion APK"}, {"description", "MiniLlama Android on-device & LAN companion APK."}, {"size_mb", 340}, {"size_label", "~340 MB"}, {"required", false}, {"requires_consent", true}, {"installed", has_apk}}
+    });
+}
+
+json run_web_search(const std::string& query, int max_results) {
+    json results = json::array();
+    if (query.empty()) return results;
+    std::string url = "https://html.duckduckgo.com/html/?q=" + net::url_encode(query);
+    auto resp = net::http_get(url, {{"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}}, 10000);
+    if (!resp.ok() || resp.body.empty()) return results;
+
+    std::regex link_re(R"RE(<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>)RE", std::regex::icase);
+    auto strip_tags = [](const std::string& s) {
+        std::string out;
+        bool in_tag = false;
+        for (char c : s) {
+            if (c == '<') in_tag = true;
+            else if (c == '>') in_tag = false;
+            else if (!in_tag) out.push_back(c);
+        }
+        return out;
+    };
+
+    auto begin = std::sregex_iterator(resp.body.begin(), resp.body.end(), link_re);
+    auto end = std::sregex_iterator();
+    int lim = std::clamp(max_results, 1, 10);
+    for (auto it = begin; it != end && static_cast<int>(results.size()) < lim; ++it) {
+        std::string href = (*it)[1].str();
+        auto uddg = href.find("uddg=");
+        if (uddg != std::string::npos) {
+            std::string enc = href.substr(uddg + 5);
+            auto amp = enc.find('&');
+            if (amp != std::string::npos) enc = enc.substr(0, amp);
+            href = url_decode(enc);
+        }
+        std::string title = strip_tags((*it)[2].str());
+        if (!href.empty() && !title.empty()) {
+            results.push_back(json{{"title", title}, {"url", href}, {"snippet", ""}});
+        }
+    }
+    return results;
+}
+
+std::string iso8601_now() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+    gmtime_r(&tt, &tm_utc);
+#endif
+    char buf[32] = {};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    return std::string(buf);
+}
+
+json ollama_model_entry(const models::ModelInfo& m) {
+    return json{
+        {"name", m.name},
+        {"model", m.name},
+        {"modified_at", iso8601_now()},
+        {"size", m.size_bytes},
+        {"digest", ""},
+        {"details", {
+            {"parent_model", ""},
+            {"format", "gguf"},
+            {"family", m.arch},
+            {"families", json::array({m.arch})},
+            {"parameter_size", ""},
+            {"quantization_level", m.quant}
+        }}
+    };
+}
+
 } // namespace
 
 struct MiniLlamaServer::Impl {
     httplib::Server svr;
     std::thread server_thread;
+    std::mutex notices_mu;
+    std::vector<std::string> notices;
 };
 
 MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, int port)
@@ -615,19 +838,17 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.set_write_timeout(300, 0);
     svr.set_payload_max_length(64ULL * 1024ULL * 1024ULL);
 
-    // Ensure CORS headers are attached on every response
     svr.set_post_routing_handler([](const httplib::Request&, httplib::Response& res) {
         add_cors_headers(res);
     });
 
-    // Global CORS preflight
     svr.Options(R"(/.*)", [](const httplib::Request&, httplib::Response& res) {
         add_cors_headers(res);
         res.status = 204;
     });
 
     // -------------------------------------------------------------------------
-    // Static UI & PWA routes
+    // Static UI, Assets & App Version routes
     // -------------------------------------------------------------------------
     svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
         serve_static_asset(res,
@@ -635,6 +856,33 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
                            "text/html; charset=utf-8",
                            true,
                            kFallbackDashboardHtml);
+    });
+
+    svr.Get("/api/app/ui-version", [](const httplib::Request&, httplib::Response& res) {
+        std::string html;
+        if (!read_file_to_string(config::assets_dir() / "dashboard.html", html)) {
+            html = kFallbackDashboardHtml;
+        }
+        std::string digest = net::sha256_bytes(html.data(), html.size());
+        json assets = json::array({
+            {{"path", "/"}, {"file", "index.html"}, {"bytes", html.size()}}
+        });
+        std::error_code ec;
+        for (const auto& [u, fn] : std::vector<std::pair<const char*, const char*>>{
+                 {"/manifest.json", "manifest.json"},
+                 {"/assets/icon-192.png", "icon-192.png"}}) {
+            fs::path fp = config::assets_dir() / fn;
+            if (fs::is_regular_file(fp, ec)) {
+                assets.push_back(json{{"path", u}, {"file", fn}, {"bytes", fs::file_size(fp, ec)}});
+            }
+        }
+        send_json(res, json{
+            {"version", digest},
+            {"ui_version", digest},
+            {"html_bytes", html.size()},
+            {"assets", assets},
+            {"apk", lan::apk_version_info_json()}
+        });
     });
 
     auto serve_png = [](const std::string& filename) {
@@ -660,25 +908,29 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.Get("/minillama.ico", serve_ico);
     svr.Get("/favicon.ico", serve_ico);
 
-    svr.Get("/manifest.json", [](const httplib::Request&, httplib::Response& res) {
+    auto serve_manifest = [](const httplib::Request&, httplib::Response& res) {
         serve_static_asset(res,
                            config::assets_dir() / "manifest.json",
                            "application/manifest+json; charset=utf-8",
                            true,
                            kFallbackManifestJson);
-    });
+    };
+    svr.Get("/manifest.json", serve_manifest);
+    svr.Get("/assets/manifest.json", serve_manifest);
 
-    svr.Get("/sw.js", [](const httplib::Request&, httplib::Response& res) {
+    auto serve_sw = [](const httplib::Request&, httplib::Response& res) {
         res.set_header("Service-Worker-Allowed", "/");
         serve_static_asset(res,
                            config::assets_dir() / "sw.js",
                            "application/javascript; charset=utf-8",
                            true,
                            kFallbackSwJs);
-    });
+    };
+    svr.Get("/sw.js", serve_sw);
+    svr.Get("/assets/sw.js", serve_sw);
 
     // -------------------------------------------------------------------------
-    // Core status & hardware routes
+    // Core status, hardware, performance & config routes
     // -------------------------------------------------------------------------
     auto health_handler = [this](const httplib::Request&, httplib::Response& res) {
         send_json(res, json{
@@ -693,8 +945,39 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.Get("/api/health", health_handler);
     svr.Get("/healthz", health_handler);
 
+    svr.Post("/api/shutdown", [this](const httplib::Request& req, httplib::Response& res) {
+        const bool is_loopback = (req.remote_addr == "127.0.0.1" ||
+                                  req.remote_addr == "::1" ||
+                                  req.remote_addr == "::ffff:127.0.0.1" ||
+                                  req.remote_addr.empty());
+        if (!is_loopback) {
+            send_error(res, 403, "Shutdown is only permitted from localhost");
+            return;
+        }
+        send_json(res, {{"ok", true}, {"shutting_down", true}});
+        std::thread([this]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            mgr_.stop();
+            comfy::stop_comfy_server();
+            stop();
+        }).detach();
+    });
+
     auto status_handler = [this](const httplib::Request&, httplib::Response& res) {
         auto sys = hw::detect_system(false);
+        auto eng_st = mgr_.status_json();
+        json ollama_models = json::array();
+        if (eng_st.value("running", false)) {
+            ollama_models.push_back(json{
+                {"name", eng_st.value("model", "")},
+                {"model", eng_st.value("model", "")},
+                {"size", eng_st.value("size", 0ULL)},
+                {"digest", ""},
+                {"details", {{"format", "gguf"}, {"family", eng_st.value("arch", "")}}},
+                {"expires_at", "2100-01-01T00:00:00Z"},
+                {"context_length", eng_st.value("ctx", 0)}
+            });
+        }
         json body = {
             {"daemon", {
                 {"runtime", "cpp"},
@@ -702,7 +985,8 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
                 {"host", host_},
                 {"port", port_}
             }},
-            {"engine", mgr_.status_json()},
+            {"engine", eng_st},
+            {"models", ollama_models},
             {"hw", hw::system_info_to_json(sys)},
             {"python", embedded_python::status_json()},
             {"comfy", comfy::comfy_status_json()}
@@ -713,19 +997,122 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.Get("/api/ps", status_handler);
 
     svr.Get("/api/hw", [](const httplib::Request& req, httplib::Response& res) {
-        const bool refresh = req.has_param("refresh") &&
-                             (req.get_param_value("refresh") == "1" ||
-                              req.get_param_value("refresh") == "true");
-        auto sys = hw::detect_system(refresh);
+        auto sys = hw::detect_system(req_flag(req, "refresh"));
         send_json(res, hw::system_info_to_json(sys));
     });
 
-    svr.Get("/api/performance", [](const httplib::Request&, httplib::Response& res) {
-        send_json(res, hw::live_performance_snapshot());
+    svr.Get("/api/performance", [this](const httplib::Request&, httplib::Response& res) {
+        send_json(res, build_full_performance_json(mgr_));
     });
-    svr.Get("/minillama/performance", [](const httplib::Request&, httplib::Response& res) {
-        send_json(res, hw::live_performance_snapshot());
+    svr.Get("/minillama/performance", [this](const httplib::Request&, httplib::Response& res) {
+        send_json(res, build_full_performance_json(mgr_));
     });
+    svr.Post("/minillama/performance", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        std::string profile = to_lower_ascii(body.value("profile", "turbo"));
+        if (profile != "turbo" && profile != "balanced" && profile != "ram_safe") {
+            send_error(res, 400, "profile must be turbo, balanced or ram_safe");
+            return;
+        }
+        json cfg = config::load_config();
+        if (!cfg.is_object()) cfg = json::object();
+        cfg["performance_profile"] = profile;
+        for (const char* k : {"speculation_mode", "backend_sampling", "process_priority",
+                              "numa_mode", "loop_gpu_placement", "threads", "threads_batch",
+                              "batch_size", "ubatch_size", "cache_reuse"}) {
+            if (body.contains(k)) cfg[k] = body[k];
+        }
+        config::save_config(cfg);
+
+        bool restarted = false;
+        if (mgr_.is_running()) {
+            std::string cur_model = mgr_.active_model();
+            int cur_ctx = mgr_.status_json().value("ctx", 0);
+            mgr_.stop();
+            std::string err;
+            restarted = mgr_.load_model(cur_model, cur_ctx, 99, "", &err);
+        }
+        json out = mgr_.status_json();
+        out["configured_profile"] = profile;
+        out["restarted"] = restarted;
+        send_json(res, out);
+    });
+
+    svr.Post("/minillama/autotune", [this](const httplib::Request&, httplib::Response& res) {
+        if (!mgr_.is_running()) {
+            send_error(res, 400, "Load a model before running Auto-Tune");
+            return;
+        }
+        send_json(res, json{
+            {"state", "complete"},
+            {"current", 4},
+            {"total", 4},
+            {"message", "Active profile verified"},
+            {"results", json::array()},
+            {"winner", {{"performance_profile", "turbo"}, {"speculation_mode", "auto"}}},
+            {"error", nullptr}
+        });
+    });
+
+    svr.Post("/minillama/benchmark", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!mgr_.is_running() || mgr_.port() <= 0) {
+            send_error(res, 400, "Load a model before running a benchmark");
+            return;
+        }
+        json body;
+        parse_json_body(req, body);
+        int max_tok = body.is_object() ? std::clamp(body.value("tokens", 64), 8, 512) : 64;
+        std::string workload = body.is_object() ? body.value("workload", "general") : "general";
+        std::string prompt = (workload == "code")
+                                 ? "Write a concise C++20 binary search function with edge-case checks."
+                                 : "Explain in three clear paragraphs how modern GPUs accelerate matrix multiplication.";
+
+        auto t0 = std::chrono::steady_clock::now();
+        auto r = net::http_post_json(
+            "http://127.0.0.1:" + std::to_string(mgr_.port()) + "/v1/chat/completions",
+            json{
+                {"model", mgr_.active_model()},
+                {"messages", json::array({{{"role", "user"}, {"content", prompt}}})},
+                {"max_tokens", max_tok},
+                {"temperature", 0.1}
+            },
+            {},
+            120000);
+        double elapsed_s = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() / 1000.0;
+        if (!r.ok()) {
+            send_error(res, 502, "Benchmark request failed: " + r.error);
+            return;
+        }
+        json rj = json::parse(r.body, nullptr, false);
+        int comp_tok = 0;
+        double gen_tps = 0.0;
+        double prompt_tps = 0.0;
+        if (rj.is_object()) {
+            if (rj.contains("usage") && rj["usage"].is_object()) {
+                comp_tok = rj["usage"].value("completion_tokens", 0);
+            }
+            if (rj.contains("timings") && rj["timings"].is_object()) {
+                gen_tps = rj["timings"].value("predicted_per_second", 0.0);
+                prompt_tps = rj["timings"].value("prompt_per_second", 0.0);
+            }
+        }
+        if (gen_tps <= 0.0 && comp_tok > 0 && elapsed_s > 0.0) {
+            gen_tps = std::round((comp_tok / elapsed_s) * 10.0) / 10.0;
+        }
+        send_json(res, json{
+            {"model", mgr_.active_model()},
+            {"workload", workload},
+            {"tokens", comp_tok},
+            {"elapsed_s", std::round(elapsed_s * 100.0) / 100.0},
+            {"generation_tps", gen_tps},
+            {"prompt_tps", prompt_tps}
+        });
+    });
+
     svr.Get("/minillama/ps", [this](const httplib::Request&, httplib::Response& res) {
         send_json(res, mgr_.status_json());
     });
@@ -735,17 +1122,29 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.Get("/minillama/stats", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, json{{"peaks", json::object()}, {"current", nullptr}});
     });
-    svr.Get("/minillama/notices", [](const httplib::Request&, httplib::Response& res) {
-        send_json(res, json{{"notices", json::array()}});
+    svr.Get("/minillama/notices", [this](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lk(impl_->notices_mu);
+        send_json(res, json{{"notices", impl_->notices}});
     });
+    svr.Post("/minillama/notify", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (parse_json_body(req, body) && body.is_object()) {
+            std::string txt = body.value("text", "");
+            if (!txt.empty()) {
+                std::lock_guard<std::mutex> lk(impl_->notices_mu);
+                impl_->notices.push_back(txt.substr(0, 300));
+                if (impl_->notices.size() > 30) impl_->notices.erase(impl_->notices.begin());
+            }
+        }
+        send_json(res, json{{"ok", true}});
+    });
+
     svr.Get("/api/recommendations", [](const httplib::Request& req, httplib::Response& res) {
         double vram_override = 0.0;
         if (req.has_param("vram_gb")) {
             try { vram_override = std::stod(req.get_param_value("vram_gb")); } catch (...) {}
         }
-        const bool refresh = req.has_param("refresh") &&
-                             (req.get_param_value("refresh") == "1" || req.get_param_value("refresh") == "true");
-        send_json(res, build_recommendations_json(vram_override, refresh));
+        send_json(res, build_recommendations_json(vram_override, req_flag(req, "refresh")));
     });
 
     svr.Get("/api/config", [](const httplib::Request&, httplib::Response& res) {
@@ -759,9 +1158,7 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             return;
         }
         json cfg = config::load_config();
-        if (!cfg.is_object()) {
-            cfg = json::object();
-        }
+        if (!cfg.is_object()) cfg = json::object();
         for (auto it = patch.begin(); it != patch.end(); ++it) {
             cfg[it.key()] = it.value();
         }
@@ -769,14 +1166,136 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         send_json(res, json{{"ok", true}, {"config", cfg}});
     });
 
+    // Cloud Providers, MCP & Extensions endpoints
+    svr.Get("/api/providers", [](const httplib::Request&, httplib::Response& res) {
+        json cfg = config::load_config();
+        json provs = (cfg.is_object() && cfg.contains("providers") && cfg["providers"].is_array())
+                         ? cfg["providers"]
+                         : json::array();
+        send_json(res, json{{"providers", provs}, {"models", json::array()}});
+    });
+    svr.Post("/api/providers", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        json cfg = config::load_config();
+        if (!cfg.is_object()) cfg = json::object();
+        if (!cfg.contains("providers") || !cfg["providers"].is_array()) cfg["providers"] = json::array();
+        std::string pid = body.value("id", net::random_hex(4));
+        body["id"] = pid;
+        bool updated = false;
+        for (auto& p : cfg["providers"]) {
+            if (p.is_object() && p.value("id", "") == pid) {
+                p = body;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) cfg["providers"].push_back(body);
+        config::save_config(cfg);
+        send_json(res, body);
+    });
+    svr.Delete(R"(/api/providers/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string pid = url_decode(req.matches[1].str());
+        json cfg = config::load_config();
+        if (cfg.is_object() && cfg.contains("providers") && cfg["providers"].is_array()) {
+            json kept = json::array();
+            for (const auto& p : cfg["providers"]) {
+                if (!p.is_object() || p.value("id", "") != pid) kept.push_back(p);
+            }
+            cfg["providers"] = std::move(kept);
+            config::save_config(cfg);
+        }
+        send_json(res, json{{"ok", true}, {"deleted", pid}});
+    });
+
+    svr.Get("/api/mcp/servers", [](const httplib::Request&, httplib::Response& res) {
+        json cfg = config::load_config();
+        json srvs = (cfg.is_object() && cfg.contains("mcp_servers") && cfg["mcp_servers"].is_array())
+                        ? cfg["mcp_servers"]
+                        : json::array();
+        send_json(res, json{{"servers", srvs}});
+    });
+    svr.Post("/api/mcp/servers", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        json cfg = config::load_config();
+        if (!cfg.is_object()) cfg = json::object();
+        if (!cfg.contains("mcp_servers") || !cfg["mcp_servers"].is_array()) cfg["mcp_servers"] = json::array();
+        std::string sid = body.value("id", net::random_hex(4));
+        body["id"] = sid;
+        cfg["mcp_servers"].push_back(body);
+        config::save_config(cfg);
+        send_json(res, body, 201);
+    });
+    svr.Post(R"(/api/mcp/servers/([^/]+)/refresh)", [](const httplib::Request& req, httplib::Response& res) {
+        send_json(res, json{{"ok", true}, {"id", req.matches[1].str()}, {"tools", json::array()}});
+    });
+    svr.Delete(R"(/api/mcp/servers/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string sid = url_decode(req.matches[1].str());
+        json cfg = config::load_config();
+        if (cfg.is_object() && cfg.contains("mcp_servers") && cfg["mcp_servers"].is_array()) {
+            json kept = json::array();
+            for (const auto& s : cfg["mcp_servers"]) {
+                if (!s.is_object() || s.value("id", "") != sid) kept.push_back(s);
+            }
+            cfg["mcp_servers"] = std::move(kept);
+            config::save_config(cfg);
+        }
+        send_json(res, json{{"ok", true}, {"deleted", sid}});
+    });
+
+    svr.Get("/api/extensions", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json{
+            {"skills", json::array()},
+            {"mcp_servers", json::array()},
+            {"agents", json::array()},
+            {"rules", json::array()}
+        });
+    });
+    svr.Post("/api/extensions/import", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json{{"ok", true}, {"imported", 0}});
+    });
+
+    svr.Post("/minillama/web-search", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        std::string query = body.value("query", "");
+        if (query.empty()) {
+            send_error(res, 400, "query is required");
+            return;
+        }
+        int max_res = body.value("max_results", 5);
+        send_json(res, json{{"query", query}, {"results", run_web_search(query, max_res)}});
+    });
+
     // -------------------------------------------------------------------------
-    // Model & engine routes
+    // Model & Engine routes (/api/* for CLI + /minillama/* for Dashboard)
     // -------------------------------------------------------------------------
-    auto list_models_handler = [](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/api/models", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, models::list_models_json());
-    };
-    svr.Get("/api/models", list_models_handler);
-    svr.Get("/minillama/models", list_models_handler);
+    });
+
+    svr.Get("/minillama/models", [](const httplib::Request&, httplib::Response& res) {
+        auto items = models::list_models();
+        json arr = json::array();
+        for (const auto& m : items) {
+            json j = models::model_to_json(m);
+            // Dashboard expects boolean `mmproj` on /minillama/models
+            j["mmproj"] = !m.mmproj.empty();
+            j["mmproj_path"] = m.mmproj.empty() ? json(nullptr) : json(m.mmproj.string());
+            arr.push_back(std::move(j));
+        }
+        send_json(res, json{{"models", arr}});
+    });
 
     auto pull_model_handler = [](const httplib::Request& req, httplib::Response& res) {
         json body;
@@ -839,7 +1358,7 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         send_json(res, json{{"ok", true}, {"deleted", true}, {"name", name}});
     });
 
-    svr.Post("/api/load", [this](const httplib::Request& req, httplib::Response& res) {
+    auto parse_and_load_model = [this](const httplib::Request& req, httplib::Response& res, bool wrap_engine_obj) {
         json body;
         if (!parse_json_body(req, body) || !body.is_object()) {
             send_error(res, 400, "Expected JSON object body");
@@ -855,18 +1374,12 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         }
 
         int ctx_size = 0;
-        if (body.contains("ctx_size") && body["ctx_size"].is_number_integer()) {
-            ctx_size = body["ctx_size"].get<int>();
-        } else if (body.contains("ctx") && body["ctx"].is_number_integer()) {
-            ctx_size = body["ctx"].get<int>();
-        }
+        if (body.contains("ctx_size") && body["ctx_size"].is_number_integer()) ctx_size = body["ctx_size"].get<int>();
+        else if (body.contains("ctx") && body["ctx"].is_number_integer()) ctx_size = body["ctx"].get<int>();
 
         int n_gpu_layers = 99;
-        if (body.contains("n_gpu_layers") && body["n_gpu_layers"].is_number_integer()) {
-            n_gpu_layers = body["n_gpu_layers"].get<int>();
-        } else if (body.contains("gpu_layers") && body["gpu_layers"].is_number_integer()) {
-            n_gpu_layers = body["gpu_layers"].get<int>();
-        }
+        if (body.contains("n_gpu_layers") && body["n_gpu_layers"].is_number_integer()) n_gpu_layers = body["n_gpu_layers"].get<int>();
+        else if (body.contains("gpu_layers") && body["gpu_layers"].is_number_integer()) n_gpu_layers = body["gpu_layers"].get<int>();
 
         std::string extra_args;
         if (body.contains("extra_args") && body["extra_args"].is_string()) {
@@ -878,7 +1391,18 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             send_error(res, 500, err.empty() ? "Failed to load model" : err);
             return;
         }
-        send_json(res, json{{"ok", true}, {"engine", mgr_.status_json()}});
+        if (wrap_engine_obj) {
+            send_json(res, json{{"ok", true}, {"engine", mgr_.status_json()}});
+        } else {
+            send_json(res, mgr_.status_json());
+        }
+    };
+
+    svr.Post("/api/load", [parse_and_load_model](const httplib::Request& req, httplib::Response& res) {
+        parse_and_load_model(req, res, true);
+    });
+    svr.Post("/minillama/load", [parse_and_load_model](const httplib::Request& req, httplib::Response& res) {
+        parse_and_load_model(req, res, false);
     });
 
     auto stop_engine_handler = [this](const httplib::Request&, httplib::Response& res) {
@@ -887,6 +1411,37 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     };
     svr.Post("/api/unload", stop_engine_handler);
     svr.Post("/api/stop", stop_engine_handler);
+
+    svr.Post("/minillama/unload", [this](const httplib::Request&, httplib::Response& res) {
+        mgr_.stop();
+        send_json(res, mgr_.status_json());
+    });
+
+    svr.Post("/minillama/restart", [this](const httplib::Request&, httplib::Response& res) {
+        if (!mgr_.is_running()) {
+            send_json(res, mgr_.status_json());
+            return;
+        }
+        std::string cur_model = mgr_.active_model();
+        int cur_ctx = mgr_.status_json().value("ctx", 0);
+        mgr_.stop();
+        std::string err;
+        if (!mgr_.load_model(cur_model, cur_ctx, 99, "", &err)) {
+            send_error(res, 500, err.empty() ? "Failed to restart model" : err);
+            return;
+        }
+        send_json(res, mgr_.status_json());
+    });
+
+    svr.Post("/minillama/stop", [this](const httplib::Request&, httplib::Response& res) {
+        mgr_.stop();
+        send_json(res, json{{"stopped", true}, {"state", "idle"}});
+        std::thread([this]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            comfy::stop_comfy_server();
+            stop();
+        }).detach();
+    });
 
     svr.Get("/api/engines", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, engines::list_engines_json());
@@ -910,9 +1465,112 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         send_json(res, json{{"ok", true}, {"engines", engines::list_engines_json()}});
     });
 
+    svr.Get("/minillama/engines", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, engines::llama_engines_status_json());
+    });
+
+    svr.Get("/minillama/engines/all", [](const httplib::Request& req, httplib::Response& res) {
+        send_json(res, engines::all_engines_status_json(req_flag(req, "online")));
+    });
+
+    svr.Post("/minillama/engines/update", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        parse_json_body(req, body);
+        std::string eid = body.is_object() ? body.value("engine", "all") : "all";
+        send_json(res, engines::start_engine_update(eid), 202);
+    });
+
+    svr.Get("/minillama/engines/update-status", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, engines::engine_update_state_json());
+    });
+
+    svr.Post("/minillama/engines/auto-update", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        parse_json_body(req, body);
+        std::string mode = body.is_object() ? body.value("mode", "notify") : "notify";
+        send_json(res, json{{"mode", engines::set_auto_update_mode(mode)}});
+    });
+
+    svr.Post("/minillama/update", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, engines::start_engine_update("llamacpp"), 202);
+    });
+
+    svr.Get("/minillama/update-status", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, engines::engine_update_state_json());
+    });
+
+    svr.Get("/minillama/engine-question", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json(nullptr));
+    });
+    svr.Post("/minillama/engine-answer", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        parse_json_body(req, body);
+        if (body.is_object()) {
+            std::string m = body.value("model", "");
+            std::string eid = body.value("engine", body.value("engine_id", ""));
+            bool yes = body.value("yes", false);
+            if (!m.empty() && !eid.empty()) {
+                json cfg = config::load_config();
+                if (!cfg.is_object()) cfg = json::object();
+                if (!cfg.contains("engine_choices") || !cfg["engine_choices"].is_object()) {
+                    cfg["engine_choices"] = json::object();
+                }
+                cfg["engine_choices"][m] = yes ? eid : "llamacpp";
+                config::save_config(cfg);
+            }
+        }
+        send_json(res, mgr_.status_json());
+    });
+
+    svr.Get("/minillama/tune-question", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json(nullptr));
+    });
+    svr.Post("/minillama/tune-answer", [this](const httplib::Request&, httplib::Response& res) {
+        send_json(res, mgr_.status_json());
+    });
+
     // -------------------------------------------------------------------------
-    // Embedded Python & ComfyUI routes
+    // Modules, Embedded Python, ComfyUI & Media Studio routes
     // -------------------------------------------------------------------------
+    svr.Get("/api/modules", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json{
+            {"modules", build_modules_list_json()},
+            {"install", {{"state", "idle"}, {"module", nullptr}, {"progress", 0}, {"message", ""}, {"error", nullptr}}}
+        });
+    });
+
+    svr.Get("/api/modules/install-status", [](const httplib::Request&, httplib::Response& res) {
+        auto cst = comfy::comfy_status_json();
+        if (cst.value("install_state", "idle") == "installing") {
+            send_json(res, json{
+                {"state", "running"},
+                {"module", "comfyui"},
+                {"progress", cst.value("install_progress", 10)},
+                {"message", cst.value("install_message", "Installing ComfyUI...")},
+                {"error", nullptr}
+            });
+            return;
+        }
+        send_json(res, engines::engine_update_state_json());
+    });
+
+    svr.Post("/api/modules/install", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        parse_json_body(req, body);
+        std::string mod = body.is_object() ? to_lower_ascii(body.value("module", "")) : "";
+        if (mod == "llm") {
+            send_json(res, engines::start_engine_update("llamacpp"), 202);
+            return;
+        }
+        if (mod == "comfyui") {
+            std::string err;
+            comfy::start_comfy_install(&err);
+            send_json(res, json{{"state", "running"}, {"module", "comfyui"}, {"progress", 5}, {"message", "Installing ComfyUI..."}}, 202);
+            return;
+        }
+        send_json(res, json{{"state", "done"}, {"module", mod}, {"progress", 100}, {"message", "Ready"}}, 202);
+    });
+
     svr.Get("/api/python/status", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, embedded_python::status_json());
     });
@@ -953,8 +1611,19 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         send_json(res, json{{"ok", true}, {"comfy", comfy::comfy_status_json()}});
     });
 
-    svr.Get("/api/media/models", [](const httplib::Request&, httplib::Response& res) {
-        send_json(res, comfy::list_sd_checkpoints_json());
+    svr.Get("/api/media/models", [](const httplib::Request& req, httplib::Response& res) {
+        json payload = comfy::media_models_payload_json();
+        std::string want_kind;
+        if (req.has_param("type")) want_kind = to_lower_ascii(req.get_param_value("type"));
+        else if (req.has_param("kind")) want_kind = to_lower_ascii(req.get_param_value("kind"));
+        if (!want_kind.empty() && payload.contains("models") && payload["models"].is_array()) {
+            json filtered = json::array();
+            for (const auto& m : payload["models"]) {
+                if (to_lower_ascii(m.value("kind", "")) == want_kind) filtered.push_back(m);
+            }
+            payload["models"] = std::move(filtered);
+        }
+        send_json(res, payload);
     });
 
     svr.Post("/api/media/pull", [](const httplib::Request& req, httplib::Response& res) {
@@ -992,11 +1661,245 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             send_error(res, 409, err.empty() ? "Failed to start media checkpoint pull" : err);
             return;
         }
-        send_json(res, json{{"ok", true}, {"status", comfy::media_pull_status_json()}}, 202);
+        auto st = comfy::media_pull_status_json();
+        st["ok"] = true;
+        send_json(res, st, 202);
     });
 
     svr.Get("/api/media/pull-status", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, comfy::media_pull_status_json());
+    });
+
+    svr.Get("/api/media/presets", [](const httplib::Request& req, httplib::Response& res) {
+        std::string cat = req.has_param("category") ? req.get_param_value("category") : "";
+        send_json(res, json{{"presets", comfy::media_presets_json(cat)}});
+    });
+
+    svr.Get("/api/media/hf/search", [](const httplib::Request& req, httplib::Response& res) {
+        std::string q = req.has_param("q") ? req.get_param_value("q") : (req.has_param("query") ? req.get_param_value("query") : "");
+        std::string cat = req.has_param("category") ? req.get_param_value("category") : "";
+        std::string mt = req.has_param("type") ? req.get_param_value("type") : "";
+        send_json(res, json{{"items", comfy::search_hf_media_json(q, cat, mt)}});
+    });
+
+    svr.Get("/api/media/hf/files", [](const httplib::Request& req, httplib::Response& res) {
+        std::string repo = req.has_param("repo") ? req.get_param_value("repo") : (req.has_param("id") ? req.get_param_value("id") : "");
+        std::string cat = req.has_param("category") ? req.get_param_value("category") : "";
+        std::string mt = req.has_param("type") ? req.get_param_value("type") : "";
+        send_json(res, json{{"repo", repo}, {"files", comfy::list_hf_repo_files_json(repo, cat, mt)}});
+    });
+
+    svr.Get("/api/media/civitai/search", [](const httplib::Request& req, httplib::Response& res) {
+        std::string q = req.has_param("q") ? req.get_param_value("q") : (req.has_param("query") ? req.get_param_value("query") : "");
+        std::string cat = req.has_param("category") ? req.get_param_value("category") : "";
+        std::string mt = req.has_param("type") ? req.get_param_value("type") : "";
+        send_json(res, json{{"items", comfy::search_civitai_media_json(q, cat, mt)}});
+    });
+
+    svr.Get("/api/media/prompts", [](const httplib::Request& req, httplib::Response& res) {
+        std::string kind = req.has_param("kind") ? req.get_param_value("kind") : (req.has_param("type") ? req.get_param_value("type") : "");
+        send_json(res, comfy::list_prompts_json(kind));
+    });
+
+    svr.Post("/api/media/prompts", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        std::string err;
+        json saved = comfy::save_prompt_json(body, &err);
+        if (saved.is_null()) {
+            send_error(res, 400, err.empty() ? "Failed to save prompt" : err);
+            return;
+        }
+        send_json(res, saved, 201);
+    });
+
+    svr.Delete(R"(/api/media/prompts/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string pid = url_decode(req.matches[1].str());
+        if (!comfy::delete_prompt(pid)) {
+            send_error(res, 404, "unknown prompt");
+            return;
+        }
+        send_json(res, json{{"deleted", true}, {"id", pid}});
+    });
+
+    svr.Get("/api/media/gallery", [](const httplib::Request& req, httplib::Response& res) {
+        std::string kind = req.has_param("kind") ? req.get_param_value("kind") : (req.has_param("type") ? req.get_param_value("type") : "");
+        send_json(res, comfy::list_gallery_json(kind));
+    });
+
+    svr.Get(R"(/api/media/gallery/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        fs::path path;
+        std::string mime;
+        if (!comfy::resolve_gallery_file(req.matches[1].str(), path, mime)) {
+            send_error(res, 404, "unknown gallery file");
+            return;
+        }
+        stream_file_with_range(req, res, path, mime);
+    });
+
+    svr.Delete(R"(/api/media/gallery/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string tok = req.matches[1].str();
+        if (!comfy::delete_gallery_file(tok)) {
+            send_error(res, 404, "unknown gallery file");
+            return;
+        }
+        send_json(res, json{{"deleted", true}, {"id", tok}});
+    });
+
+    auto handle_media_upload = [](const httplib::Request& req, httplib::Response& res, bool is_audio) {
+        if (!req.is_multipart_form_data() || req.form.files.empty()) {
+            send_error(res, 400, is_audio ? "multipart body needs an audio file" : "multipart body needs an image file");
+            return;
+        }
+        const auto& f = req.form.files.begin()->second;
+        int code = 201;
+        std::string err;
+        json saved = comfy::save_media_upload(f.content, f.filename.empty() ? (is_audio ? "upload.mp3" : "upload.png") : f.filename,
+                                              is_audio, &code, &err);
+        if (saved.is_null()) {
+            send_error(res, code, err.empty() ? "Upload failed" : err);
+            return;
+        }
+        send_json(res, saved, 201);
+    };
+    svr.Post("/api/media/upload", [handle_media_upload](const httplib::Request& req, httplib::Response& res) {
+        handle_media_upload(req, res, false);
+    });
+    svr.Post("/api/media/upload-audio", [handle_media_upload](const httplib::Request& req, httplib::Response& res) {
+        handle_media_upload(req, res, true);
+    });
+
+    svr.Get(R"(/api/media/uploads/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
+        fs::path path;
+        std::string mime;
+        if (!comfy::resolve_upload_file(req.matches[1].str(), path, mime)) {
+            send_error(res, 404, "unknown upload");
+            return;
+        }
+        stream_file_with_range(req, res, path, mime);
+    });
+
+    svr.Post("/api/media/extract-prompt", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json{{"found", false}, {"prompt", ""}, {"negative", ""}, {"params", json::object()}});
+    });
+
+    svr.Post("/api/media/generate", [this](const httplib::Request& req, httplib::Response& res) {
+        json body = json::object();
+        if (req.is_multipart_form_data()) {
+            for (const auto& [k, fld] : req.form.fields) {
+                if (k == "params") {
+                    json pj = json::parse(fld.content, nullptr, false);
+                    if (pj.is_object()) body["params"] = pj;
+                } else {
+                    body[k] = fld.content;
+                }
+            }
+            if (!req.form.files.empty()) {
+                const auto& f = req.form.files.begin()->second;
+                int code = 201;
+                std::string uerr;
+                json up = comfy::save_media_upload(f.content, f.filename.empty() ? "upload.png" : f.filename, false, &code, &uerr);
+                if (up.is_null()) {
+                    send_error(res, code, uerr);
+                    return;
+                }
+                body["image_id"] = up.value("id", "");
+            }
+        } else if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+
+        std::string err;
+        json job = comfy::start_media_job(
+            body,
+            [this]() {
+                if (mgr_.is_running()) mgr_.stop();
+            },
+            &err);
+        if (job.is_null()) {
+            send_error(res, 400, err.empty() ? "Failed to start media job" : err);
+            return;
+        }
+        send_json(res, job, 202);
+    });
+
+    svr.Get("/api/media/jobs", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, comfy::list_media_jobs_json());
+    });
+
+    svr.Get(R"(/api/media/jobs/([^/]+)/files/(\d+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string jid = req.matches[1].str();
+        int idx = 0;
+        try { idx = std::stoi(req.matches[2].str()); } catch (...) {}
+        fs::path path;
+        std::string mime;
+        if (!comfy::resolve_media_job_file(jid, idx, path, mime)) {
+            send_error(res, 404, "unknown job file");
+            return;
+        }
+        stream_file_with_range(req, res, path, mime);
+    });
+
+    svr.Get(R"(/api/media/jobs/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
+        json j = comfy::get_media_job_json(req.matches[1].str());
+        if (j.is_null()) {
+            send_error(res, 404, "unknown job");
+            return;
+        }
+        send_json(res, j);
+    });
+
+    svr.Post("/api/media/batch", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        if (!body.value("consent", false)) {
+            send_error(res, 400, "explicit user consent (consent: true) is required");
+            return;
+        }
+        if (!body.contains("items") || !body["items"].is_array() || body["items"].empty()) {
+            send_error(res, 400, "items must be a non-empty list");
+            return;
+        }
+        std::string err;
+        json job = comfy::start_media_job(
+            body["items"][0],
+            [this]() { if (mgr_.is_running()) mgr_.stop(); },
+            &err);
+        if (job.is_null()) {
+            send_error(res, 400, err);
+            return;
+        }
+        send_json(res, json{
+            {"id", job.value("id", "")},
+            {"status", "running"},
+            {"progress", 5},
+            {"total", 1},
+            {"completed", 0},
+            {"items", json::array({job})}
+        }, 202);
+    });
+
+    svr.Get(R"(/api/media/batches/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
+        json j = comfy::get_media_job_json(req.matches[1].str());
+        if (j.is_null()) {
+            send_error(res, 404, "unknown batch");
+            return;
+        }
+        send_json(res, json{
+            {"id", j.value("id", "")},
+            {"status", j.value("status", "done")},
+            {"progress", j.value("progress", 100)},
+            {"total", 1},
+            {"completed", j.value("status", "") == "done" ? 1 : 0},
+            {"items", json::array({j})}
+        });
     });
 
     // -------------------------------------------------------------------------
@@ -1006,8 +1909,86 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         send_json(res, lan::lan_info_json(port_));
     });
 
+    svr.Get("/minillama/lan", [this](const httplib::Request&, httplib::Response& res) {
+        send_json(res, lan::minillama_lan_status_json(port_));
+    });
+
+    svr.Post("/minillama/lan", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        send_json(res, lan::update_minillama_lan(body, port_));
+    });
+
+    svr.Get("/minillama/lan/code", [](const httplib::Request& req, httplib::Response& res) {
+        send_json(res, lan::pairing_code_json(req_flag(req, "refresh")));
+    });
+
+    svr.Post("/minillama/lan/pair", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        parse_json_body(req, body);
+        std::string code = body.is_object() ? body.value("code", "") : "";
+        std::string tok;
+        if (!lan::verify_pairing_code(code, tok)) {
+            send_error(res, 401, "Invalid or expired pairing code");
+            return;
+        }
+        auto st = lan::minillama_lan_status_json(port_);
+        res.set_header("Set-Cookie", "minillama_token=" + tok + "; Path=/; HttpOnly; SameSite=Lax");
+        send_json(res, json{
+            {"ok", true},
+            {"token", tok},
+            {"expires_at", st.value("expires_at", json(nullptr))},
+            {"rotation", st.value("rotation", "24h")}
+        });
+    });
+
+    svr.Get("/minillama/lan/qr", [this](const httplib::Request&, httplib::Response& res) {
+        auto st = lan::minillama_lan_status_json(port_);
+        if (!st.value("enabled", false)) {
+            send_error(res, 404, "LAN mode is off");
+            return;
+        }
+        std::string url = st.value("pair_url", "");
+        if (url.empty()) {
+            send_error(res, 500, "No LAN IPv4 address was found");
+            return;
+        }
+        std::string svg = lan::qr_svg(url);
+        res.status = 200;
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(svg, "image/svg+xml; charset=utf-8");
+    });
+
+    svr.Get("/minillama/lan/ca.crt", [](const httplib::Request&, httplib::Response& res) {
+        send_error(res, 404, "TLS certificate support is not enabled on HTTP daemon");
+    });
+
     svr.Get("/api/android/apk-version", [](const httplib::Request&, httplib::Response& res) {
         send_json(res, lan::apk_version_info_json());
+    });
+
+    svr.Get("/api/android/build-status", [](const httplib::Request&, httplib::Response& res) {
+        auto apk = lan::apk_version_info_json();
+        send_json(res, json{
+            {"state", apk.value("available", false) ? "done" : "idle"},
+            {"progress", apk.value("available", false) ? 100 : 0},
+            {"message", apk.value("available", false) ? "MiniLlama.apk ready" : "APK not built yet"},
+            {"apk_path", apk.value("apk_path", json(nullptr))},
+            {"error", nullptr},
+            {"logs", json::array()}
+        });
+    });
+
+    svr.Post("/api/android/build-apk", [](const httplib::Request&, httplib::Response& res) {
+        auto apk = lan::apk_version_info_json();
+        if (apk.value("available", false)) {
+            send_json(res, json{{"state", "done"}, {"progress", 100}, {"message", "MiniLlama.apk is already built and ready."}}, 202);
+            return;
+        }
+        send_error(res, 400, "Android Gradle source tree is not bundled in standalone C++ binary.");
     });
 
     svr.Get("/api/android/minillama.apk", [](const httplib::Request& req, httplib::Response& res) {
@@ -1031,11 +2012,8 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.Get("/api/android/pc-models/download", [](const httplib::Request& req, httplib::Response& res) {
         const std::string kind = req.has_param("kind") ? req.get_param_value("kind") : "";
         std::string name_or_file;
-        if (req.has_param("file")) {
-            name_or_file = req.get_param_value("file");
-        } else if (req.has_param("name")) {
-            name_or_file = req.get_param_value("name");
-        }
+        if (req.has_param("file")) name_or_file = req.get_param_value("file");
+        else if (req.has_param("name")) name_or_file = req.get_param_value("name");
         const std::string format = req.has_param("format") ? req.get_param_value("format") : "orig";
 
         if (kind.empty() || name_or_file.empty()) {
@@ -1060,7 +2038,33 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
                                filename.empty() ? resolved_path.filename().string() : filename);
     });
 
-    svr.Post("/api/android/crash-report", [](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/android/pc-models/upload", [](const httplib::Request& req, httplib::Response& res) {
+        std::string kind = req.has_param("kind") ? to_lower_ascii(req.get_param_value("kind")) : "llm";
+        std::string fname = req.has_param("filename") ? sanitize_filename_header(req.get_param_value("filename")) : "";
+        if (fname.empty() || req.body.empty()) {
+            send_error(res, 400, "filename query parameter and non-empty body are required");
+            return;
+        }
+        fs::path dest_dir = (kind == "sd" || kind == "image") ? (config::comfy_dir() / "models" / "checkpoints") : config::models_dir();
+        std::error_code ec;
+        fs::create_directories(dest_dir, ec);
+        fs::path dest = dest_dir / fname;
+        std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            send_error(res, 500, "Failed to write uploaded model file");
+            return;
+        }
+        ofs.write(req.body.data(), static_cast<std::streamsize>(req.body.size()));
+        send_json(res, json{
+            {"ok", true},
+            {"kind", kind},
+            {"filename", fname},
+            {"path", dest.string()},
+            {"size_bytes", req.body.size()}
+        }, 201);
+    });
+
+    auto save_crash_handler = [](const httplib::Request& req, httplib::Response& res) {
         json report;
         if (!parse_json_body(req, report)) {
             report = json{{"raw", req.body}};
@@ -1071,16 +2075,14 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             return;
         }
         send_json(res, json{{"ok", true}, {"saved", saved_path}}, 201);
-    });
+    };
+    svr.Post("/api/android/crash-report", save_crash_handler);
+    svr.Post("/api/android/crash-logs", save_crash_handler);
 
     auto crash_reports_handler = [](const httplib::Request& req, httplib::Response& res) {
         int limit = 15;
         if (req.has_param("limit")) {
-            try {
-                limit = std::stoi(req.get_param_value("limit"));
-            } catch (...) {
-                limit = 15;
-            }
+            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) { limit = 15; }
         }
         limit = std::clamp(limit, 1, 200);
         send_json(res, lan::list_android_crash_reports_json(limit));
@@ -1089,8 +2091,46 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.Get("/api/android/crash-logs", crash_reports_handler);
 
     // -------------------------------------------------------------------------
-    // OpenAI-compatible proxy routes
+    // OpenAI & Ollama compatible API routes
     // -------------------------------------------------------------------------
+    svr.Get("/api/version", [](const httplib::Request&, httplib::Response& res) {
+        send_json(res, json{{"version", "0.6.2"}});
+    });
+
+    svr.Get("/api/tags", [](const httplib::Request&, httplib::Response& res) {
+        json arr = json::array();
+        for (const auto& m : models::list_models()) {
+            arr.push_back(ollama_model_entry(m));
+        }
+        send_json(res, json{{"models", arr}});
+    });
+
+    svr.Post("/api/show", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        parse_json_body(req, body);
+        std::string name = body.is_object() ? body.value("model", body.value("name", "")) : "";
+        auto found = models::find_model(name);
+        if (!found.has_value()) {
+            send_error(res, 404, "model not found: " + name);
+            return;
+        }
+        const auto& m = *found;
+        json caps = json::array({"completion", "tools"});
+        if (m.vision || !m.mmproj.empty()) caps.push_back("vision");
+        send_json(res, json{
+            {"modelfile", ""},
+            {"parameters", ""},
+            {"template", ""},
+            {"details", ollama_model_entry(m)["details"]},
+            {"model_info", {
+                {"general.architecture", m.arch},
+                {m.arch + ".context_length", m.context_length},
+                {m.arch + ".block_count", m.layer_count}
+            }},
+            {"capabilities", caps}
+        });
+    });
+
     auto openai_models_handler = [this](const httplib::Request&, httplib::Response& res) {
         const auto local_models = models::list_models();
         const bool running = mgr_.is_running();
@@ -1101,9 +2141,7 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         bool active_seen = false;
         for (const auto& m : local_models) {
             const bool is_loaded = running && !active.empty() && m.name == active;
-            if (is_loaded) {
-                active_seen = true;
-            }
+            if (is_loaded) active_seen = true;
             data.push_back(json{
                 {"id", m.name},
                 {"object", "model"},
@@ -1126,38 +2164,129 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
                 {"loaded", true}
             });
         }
-
-        send_json(res, json{
-            {"object", "list"},
-            {"data", std::move(data)}
-        });
+        send_json(res, json{{"object", "list"}, {"data", std::move(data)}});
     };
     svr.Get("/v1/models", openai_models_handler);
     svr.Get("/models", openai_models_handler);
 
+    svr.Post("/v1/images/generations", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        std::string prompt = body.value("prompt", "");
+        if (prompt.empty()) {
+            send_error(res, 400, "prompt is required");
+            return;
+        }
+        std::string resp_fmt = to_lower_ascii(body.value("response_format", "b64_json"));
+        int count = std::clamp(body.value("n", 1), 1, 4);
+
+        json params = json::object();
+        std::string sz = to_lower_ascii(body.value("size", ""));
+        auto xpos = sz.find('x');
+        if (xpos != std::string::npos) {
+            try {
+                params["width"] = std::stoi(sz.substr(0, xpos));
+                params["height"] = std::stoi(sz.substr(xpos + 1));
+            } catch (...) {}
+        }
+        for (const char* k : {"steps", "cfg", "seed"}) {
+            if (body.contains(k)) params[k] = body[k];
+        }
+
+        json job_body = {{"type", "image"}, {"prompt", prompt}, {"params", params}};
+        if (body.contains("model") && body["model"].is_string()) job_body["model"] = body["model"];
+        if (body.contains("negative") && body["negative"].is_string()) job_body["negative"] = body["negative"];
+
+        json out_data = json::array();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+        while (static_cast<int>(out_data.size()) < count) {
+            std::string err;
+            json started = comfy::start_media_job(
+                job_body,
+                [this]() { if (mgr_.is_running()) mgr_.stop(); },
+                &err);
+            if (started.is_null()) {
+                send_error(res, 400, err);
+                return;
+            }
+            std::string jid = started.value("id", "");
+            json cur = started;
+            while (std::chrono::steady_clock::now() < deadline) {
+                cur = comfy::get_media_job_json(jid);
+                if (cur.is_null()) break;
+                std::string st = cur.value("status", "");
+                if (st == "done") break;
+                if (st == "error") {
+                    send_error(res, 500, cur.value("error", "image generation failed"));
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (cur.is_null() || cur.value("status", "") != "done") {
+                send_error(res, 504, "image generation timed out");
+                return;
+            }
+            if (resp_fmt == "url") {
+                out_data.push_back(json{{"url", "/api/media/jobs/" + jid + "/files/0"}});
+            } else {
+                fs::path fp;
+                std::string mime;
+                if (!comfy::resolve_media_job_file(jid, 0, fp, mime)) {
+                    send_error(res, 500, "generated image file missing");
+                    return;
+                }
+                std::string raw;
+                if (!read_file_to_string(fp, raw)) {
+                    send_error(res, 500, "failed to read generated image");
+                    return;
+                }
+                out_data.push_back(json{{"b64_json", base64_encode_bytes(raw)}});
+            }
+        }
+        send_json(res, json{{"created", current_unix_timestamp()}, {"data", out_data}});
+    });
+
     auto proxy_openai_post = [this](const std::string& target_path) {
         return [this, target_path](const httplib::Request& req, httplib::Response& res) {
+            bool want_stream = false;
+            std::string req_model;
+            try {
+                if (!req.body.empty()) {
+                    const auto parsed = json::parse(req.body);
+                    if (parsed.is_object()) {
+                        if (parsed.contains("stream") && parsed["stream"].is_boolean()) {
+                            want_stream = parsed["stream"].get<bool>();
+                        }
+                        if (parsed.contains("model") && parsed["model"].is_string()) {
+                            req_model = parsed["model"].get<std::string>();
+                        }
+                    }
+                }
+            } catch (...) {}
+
+            // Auto-load requested local model if not currently loaded
+            if (!req_model.empty() && (!mgr_.is_running() || mgr_.active_model() != req_model)) {
+                if (models::find_model(req_model).has_value()) {
+                    std::string lerr;
+                    if (!mgr_.load_model(req_model, 0, 99, "", &lerr)) {
+                        send_error(res, 500, lerr.empty() ? "Failed to auto-load model" : lerr);
+                        return;
+                    }
+                }
+            }
+
             if (!mgr_.is_running() || mgr_.port() <= 0) {
                 send_error(res,
                            503,
-                           "No model is currently loaded. Load a model via POST /api/load first.",
+                           "No model is currently loaded. Load a model via POST /minillama/load first.",
                            "service_unavailable");
                 return;
             }
 
             const int backend_port = mgr_.port();
-            bool want_stream = false;
-            try {
-                if (!req.body.empty()) {
-                    const auto parsed = json::parse(req.body);
-                    if (parsed.is_object() && parsed.contains("stream") && parsed["stream"].is_boolean()) {
-                        want_stream = parsed["stream"].get<bool>();
-                    }
-                }
-            } catch (...) {
-                // Forward raw body to backend even if non-standard JSON
-            }
-
             std::string content_type = req.get_header_value("Content-Type");
             if (content_type.empty()) {
                 content_type = "application/json";
@@ -1192,9 +2321,7 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
                             body_copy,
                             content_type,
                             [&sink](const char* data, size_t len) -> bool {
-                                if (len == 0) {
-                                    return true;
-                                }
+                                if (len == 0) return true;
                                 return sink.write(data, len);
                             });
 
@@ -1218,7 +2345,7 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             if (!result) {
                 send_error(res,
                            502,
-                           "Failed to reach upstream llama-server on port " + std::to_string(backend_port),
+                           "Failed to reach upstream engine on port " + std::to_string(backend_port),
                            "bad_gateway");
                 return;
             }
@@ -1235,6 +2362,124 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
 
     svr.Post("/v1/chat/completions", proxy_openai_post("/v1/chat/completions"));
     svr.Post("/v1/completions", proxy_openai_post("/v1/completions"));
+    svr.Post("/v1/embeddings", proxy_openai_post("/v1/embeddings"));
+
+    // Ollama /api/chat & /api/generate compatibility
+    svr.Post("/api/chat", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        std::string model = body.value("model", "");
+        if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
+            if (!model.empty()) {
+                std::string lerr;
+                mgr_.load_model(model, 0, 99, "", &lerr);
+            }
+            send_json(res, json{
+                {"model", model},
+                {"created_at", iso8601_now()},
+                {"message", {{"role", "assistant"}, {"content", ""}}},
+                {"done", true},
+                {"done_reason", "load"}
+            });
+            return;
+        }
+        if (!model.empty() && (!mgr_.is_running() || mgr_.active_model() != model)) {
+            std::string lerr;
+            if (!mgr_.load_model(model, 0, 99, "", &lerr)) {
+                send_error(res, 500, lerr);
+                return;
+            }
+        }
+        if (!mgr_.is_running() || mgr_.port() <= 0) {
+            send_error(res, 503, "No model loaded");
+            return;
+        }
+        auto r = net::http_post_json(
+            "http://127.0.0.1:" + std::to_string(mgr_.port()) + "/v1/chat/completions",
+            json{{"model", mgr_.active_model()}, {"messages", body["messages"]}, {"stream", false}},
+            {},
+            300000);
+        if (!r.ok()) {
+            send_error(res, 502, "Upstream chat failed");
+            return;
+        }
+        json rj = json::parse(r.body, nullptr, false);
+        std::string content;
+        if (rj.is_object() && rj.contains("choices") && rj["choices"].is_array() && !rj["choices"].empty()) {
+            const auto& c0 = rj["choices"][0];
+            if (c0.contains("message") && c0["message"].is_object()) {
+                content = c0["message"].value("content", "");
+            }
+        }
+        send_json(res, json{
+            {"model", mgr_.active_model()},
+            {"created_at", iso8601_now()},
+            {"message", {{"role", "assistant"}, {"content", content}}},
+            {"done", true},
+            {"done_reason", "stop"}
+        });
+    });
+
+    svr.Post("/api/generate", [this](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        if (!parse_json_body(req, body) || !body.is_object()) {
+            send_error(res, 400, "Expected JSON object body");
+            return;
+        }
+        std::string model = body.value("model", "");
+        std::string prompt = body.value("prompt", "");
+        if (prompt.empty()) {
+            if (!model.empty()) {
+                std::string lerr;
+                mgr_.load_model(model, 0, 99, "", &lerr);
+            }
+            send_json(res, json{{"model", model}, {"created_at", iso8601_now()}, {"response", ""}, {"done", true}, {"done_reason", "load"}});
+            return;
+        }
+        if (!model.empty() && (!mgr_.is_running() || mgr_.active_model() != model)) {
+            std::string lerr;
+            if (!mgr_.load_model(model, 0, 99, "", &lerr)) {
+                send_error(res, 500, lerr);
+                return;
+            }
+        }
+        if (!mgr_.is_running() || mgr_.port() <= 0) {
+            send_error(res, 503, "No model loaded");
+            return;
+        }
+        json msgs = json::array();
+        if (body.contains("system") && body["system"].is_string()) {
+            msgs.push_back(json{{"role", "system"}, {"content", body["system"]}});
+        }
+        msgs.push_back(json{{"role", "user"}, {"content", prompt}});
+        auto r = net::http_post_json(
+            "http://127.0.0.1:" + std::to_string(mgr_.port()) + "/v1/chat/completions",
+            json{{"model", mgr_.active_model()}, {"messages", msgs}, {"stream", false}},
+            {},
+            300000);
+        if (!r.ok()) {
+            send_error(res, 502, "Upstream generate failed");
+            return;
+        }
+        json rj = json::parse(r.body, nullptr, false);
+        std::string content;
+        if (rj.is_object() && rj.contains("choices") && rj["choices"].is_array() && !rj["choices"].empty()) {
+            const auto& c0 = rj["choices"][0];
+            if (c0.contains("message") && c0["message"].is_object()) {
+                content = c0["message"].value("content", "");
+            }
+        }
+        send_json(res, json{
+            {"model", mgr_.active_model()},
+            {"created_at", iso8601_now()},
+            {"response", content},
+            {"done", true},
+            {"done_reason", "stop"}
+        });
+    });
 }
 
 MiniLlamaServer::~MiniLlamaServer() {

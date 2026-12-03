@@ -1155,17 +1155,27 @@ bool delete_model(const std::string& name, std::string* error_out) {
 json model_to_json(const ModelInfo& m) {
     const double size_gb = std::round((static_cast<double>(m.size_bytes) /
                                        (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
+    const std::string low_arch = to_lower_ascii(m.arch);
+    const std::string low_name = to_lower_ascii(m.name);
+    const bool is_moe = (low_arch.find("moe") != std::string::npos) ||
+                        (low_arch.find("exp") != std::string::npos) ||
+                        (low_name.find("-a3b") != std::string::npos) ||
+                        (low_name.find("-moe") != std::string::npos);
     return json{
         {"name", m.name},
         {"path", path_to_utf8(m.path)},
         {"mmproj", m.mmproj.empty() ? std::string("") : path_to_utf8(m.mmproj)},
+        {"has_mmproj", !m.mmproj.empty()},
+        {"size", m.size_bytes},
         {"size_bytes", m.size_bytes},
         {"size_gb", size_gb},
         {"mmproj_size_bytes", m.mmproj_size_bytes},
         {"arch", m.arch},
         {"quant", m.quant},
+        {"max_ctx", m.context_length},
         {"context_length", m.context_length},
         {"layer_count", m.layer_count},
+        {"is_moe", is_moe},
         {"is_split", m.is_split},
         {"vision", m.vision}
     };

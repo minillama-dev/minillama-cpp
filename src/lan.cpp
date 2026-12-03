@@ -679,9 +679,565 @@ json list_android_crash_reports_json(int limit) {
         {"count", reports.size()},
         {"reports", reports},
         {"last_text", last_text},
+        {"last_crash_text", last_text},
         {"last_crash_path", path_to_utf8(last_txt_path)},
         {"jsonl_path", path_to_utf8(jsonl_path)},
     };
+}
+
+namespace {
+
+std::mutex g_pair_mutex;
+std::string g_pair_code;
+double g_pair_expires_at = 0.0;
+std::vector<double> g_pair_failures;
+
+double now_unix_seconds() {
+    return std::chrono::duration<double>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string detect_mdns_hostname() {
+#ifdef _WIN32
+    wchar_t buf[256] = {};
+    DWORD sz = 255;
+    if (GetComputerNameExW(ComputerNameDnsHostname, buf, &sz) && sz > 0) {
+        std::string h = trim(wide_to_utf8(buf));
+        if (!h.empty()) {
+            if (to_lower(h).rfind(".local") == h.size() - 6 && h.size() > 6) return h;
+            return h + ".local";
+        }
+    }
+#else
+    char buf[256] = {};
+    if (::gethostname(buf, sizeof(buf) - 1) == 0 && buf[0] != '\0') {
+        std::string h = trim(buf);
+        if (!h.empty()) {
+            if (to_lower(h).rfind(".local") == h.size() - 6 && h.size() > 6) return h;
+            return h + ".local";
+        }
+    }
+#endif
+    return "minillama.local";
+}
+
+std::string ensure_lan_token(bool rotate) {
+    std::lock_guard<std::mutex> lk(g_token_mutex);
+    json cfg = config::load_config();
+    std::string tok = trim(config::get_string(cfg, "lan_token"));
+    if (tok.empty()) {
+        tok = trim(config::get_string(cfg, "lan_pair_token"));
+    }
+    double now = now_unix_seconds();
+    std::string rot = to_lower(trim(config::get_string(cfg, "lan_token_rotation", "daily")));
+    if (rot != "manual") rot = "daily";
+    double created = cfg.value("lan_token_created", 0.0);
+    bool expired = (rot == "daily" && created > 0.0 && (now - created) >= 86400.0);
+    if (rotate || tok.empty() || expired) {
+        tok = net::random_hex(24);
+        cfg["lan_token"] = tok;
+        cfg["lan_pair_token"] = tok;
+        cfg["lan_token_created"] = now;
+        config::save_config(cfg);
+    } else if (!cfg.contains("lan_token")) {
+        cfg["lan_token"] = tok;
+        if (created <= 0.0) cfg["lan_token_created"] = now;
+        config::save_config(cfg);
+    }
+    return tok;
+}
+
+// Compact ISO/IEC 18004 QR Code (versions 1-10, ECC M/L)
+struct QrBlockSpec { int count; int dlen; int eclen; };
+
+std::vector<QrBlockSpec> qr_blocks_M(int ver) {
+    switch (ver) {
+        case 1:  return {{1, 16, 10}};
+        case 2:  return {{1, 28, 16}};
+        case 3:  return {{1, 44, 26}};
+        case 4:  return {{2, 32, 18}};
+        case 5:  return {{2, 43, 24}};
+        case 6:  return {{4, 27, 16}};
+        case 7:  return {{4, 31, 18}};
+        case 8:  return {{2, 38, 22}, {2, 39, 22}};
+        case 9:  return {{3, 36, 22}, {2, 37, 22}};
+        case 10: return {{4, 43, 26}, {1, 44, 26}};
+        default: return {{4, 68, 18}, {2, 69, 18}}; // fallback L10
+    }
+}
+
+std::vector<QrBlockSpec> qr_blocks_L(int ver) {
+    switch (ver) {
+        case 1:  return {{1, 19, 7}};
+        case 2:  return {{1, 34, 10}};
+        case 3:  return {{1, 55, 15}};
+        case 4:  return {{1, 80, 20}};
+        case 5:  return {{1, 108, 26}};
+        case 6:  return {{2, 68, 18}};
+        case 7:  return {{2, 78, 20}};
+        case 8:  return {{2, 97, 24}};
+        case 9:  return {{2, 116, 30}};
+        default: return {{2, 68, 18}, {2, 69, 18}};
+    }
+}
+
+std::vector<int> qr_align_coords(int ver) {
+    switch (ver) {
+        case 2: return {18};
+        case 3: return {22};
+        case 4: return {26};
+        case 5: return {30};
+        case 6: return {34};
+        case 7: return {6, 22, 38};
+        case 8: return {6, 24, 42};
+        case 9: return {6, 26, 46};
+        case 10: return {6, 28, 50};
+        default: return {};
+    }
+}
+
+struct GfTables {
+    int exp[512]{};
+    int log[256]{};
+    GfTables() {
+        int x = 1;
+        for (int i = 0; i < 255; ++i) {
+            exp[i] = x;
+            log[x] = i;
+            x <<= 1;
+            if (x & 0x100) x ^= 0x11D;
+        }
+        for (int i = 255; i < 512; ++i) exp[i] = exp[i - 255];
+    }
+    int mul(int a, int b) const {
+        if (a == 0 || b == 0) return 0;
+        return exp[log[a & 0xFF] + log[b & 0xFF]];
+    }
+};
+
+const GfTables& gf() {
+    static const GfTables t;
+    return t;
+}
+
+std::vector<int> rs_encode(const std::vector<int>& data, int degree) {
+    const auto& gft = gf();
+    std::vector<int> gen = {1};
+    for (int i = 0; i < degree; ++i) {
+        std::vector<int> nxt(gen.size() + 1, 0);
+        for (size_t j = 0; j < gen.size(); ++j) {
+            nxt[j] ^= gft.mul(gen[j], gft.exp[i]);
+            nxt[j + 1] ^= gen[j];
+        }
+        gen = std::move(nxt);
+    }
+    std::reverse(gen.begin(), gen.end());
+    std::vector<int> rest(static_cast<size_t>(degree), 0);
+    for (int byte : data) {
+        int factor = byte ^ rest[0];
+        for (int i = 0; i < degree - 1; ++i) rest[i] = rest[i + 1];
+        rest[degree - 1] = 0;
+        for (int i = 0; i < degree; ++i) {
+            rest[i] ^= gft.mul(gen[i + 1], factor);
+        }
+    }
+    return rest;
+}
+
+std::vector<std::vector<int>> build_qr_matrix(const std::string& text) {
+    bool use_L = false;
+    int version = -1;
+    std::vector<QrBlockSpec> specs;
+    for (int pass = 0; pass < 2 && version < 0; ++pass) {
+        use_L = (pass == 1);
+        for (int ver = 1; ver <= 10; ++ver) {
+            auto sp = use_L ? qr_blocks_L(ver) : qr_blocks_M(ver);
+            int cap = 0;
+            for (const auto& b : sp) cap += b.count * b.dlen;
+            int count_bits = (ver <= 9) ? 8 : 16;
+            int needed = (4 + count_bits + 8 * static_cast<int>(text.size()) + 7) / 8;
+            if (needed <= cap) {
+                version = ver;
+                specs = std::move(sp);
+                break;
+            }
+        }
+    }
+    if (version < 0) return {};
+
+    int cap = 0;
+    for (const auto& b : specs) cap += b.count * b.dlen;
+    int count_bits = (version <= 9) ? 8 : 16;
+    std::vector<int> bits = {0, 1, 0, 0};
+    for (int i = 0; i < count_bits; ++i) bits.push_back((static_cast<int>(text.size()) >> (count_bits - 1 - i)) & 1);
+    for (unsigned char ch : text) {
+        for (int i = 0; i < 8; ++i) bits.push_back((ch >> (7 - i)) & 1);
+    }
+    int room = cap * 8 - static_cast<int>(bits.size());
+    for (int i = 0; i < std::min(4, std::max(0, room)); ++i) bits.push_back(0);
+    while (bits.size() % 8 != 0) bits.push_back(0);
+
+    std::vector<int> payload;
+    for (size_t i = 0; i < bits.size(); i += 8) {
+        int acc = 0;
+        for (size_t j = 0; j < 8; ++j) acc = (acc << 1) | bits[i + j];
+        payload.push_back(acc);
+    }
+    const int pad[2] = {0xEC, 0x11};
+    for (int i = 0; static_cast<int>(payload.size()) < cap; ++i) payload.push_back(pad[i % 2]);
+    payload.resize(static_cast<size_t>(cap));
+
+    std::vector<std::pair<std::vector<int>, std::vector<int>>> blocks;
+    size_t offset = 0;
+    size_t max_d = 0, max_e = 0;
+    for (const auto& b : specs) {
+        for (int c = 0; c < b.count; ++c) {
+            std::vector<int> chunk(payload.begin() + static_cast<std::ptrdiff_t>(offset),
+                                   payload.begin() + static_cast<std::ptrdiff_t>(offset + b.dlen));
+            offset += static_cast<size_t>(b.dlen);
+            auto ec = rs_encode(chunk, b.eclen);
+            max_d = std::max(max_d, chunk.size());
+            max_e = std::max(max_e, ec.size());
+            blocks.emplace_back(std::move(chunk), std::move(ec));
+        }
+    }
+    std::vector<int> interleaved;
+    for (size_t i = 0; i < max_d; ++i) {
+        for (const auto& bl : blocks) if (i < bl.first.size()) interleaved.push_back(bl.first[i]);
+    }
+    for (size_t i = 0; i < max_e; ++i) {
+        for (const auto& bl : blocks) if (i < bl.second.size()) interleaved.push_back(bl.second[i]);
+    }
+
+    const int n = 21 + 4 * (version - 1);
+    std::vector<std::vector<bool>> res(static_cast<size_t>(n), std::vector<bool>(static_cast<size_t>(n), false));
+    auto mark = [&](int r, int c) {
+        if (r >= 0 && r < n && c >= 0 && c < n) res[r][c] = true;
+    };
+    auto mark_finder = [&](int r0, int c0) {
+        for (int r = r0 - 1; r < r0 + 8; ++r)
+            for (int c = c0 - 1; c < c0 + 8; ++c) mark(r, c);
+    };
+    mark_finder(0, 0);
+    mark_finder(0, n - 7);
+    mark_finder(n - 7, 0);
+    for (int i = 0; i < n; ++i) { mark(6, i); mark(i, 6); }
+    for (int r = 0; r < 9; ++r) { mark(8, r); mark(r, 8); }
+    for (int r = 0; r < 8; ++r) { mark(8, n - 1 - r); mark(n - 1 - r, 8); }
+    mark(8, n - 8);
+    auto aligns = qr_align_coords(version);
+    for (int r : aligns) {
+        for (int c : aligns) {
+            if ((r < 9 && c < 9) || (r < 9 && c > n - 10) || (r > n - 10 && c < 9)) continue;
+            for (int dr = -2; dr <= 2; ++dr)
+                for (int dc = -2; dc <= 2; ++dc) mark(r + dr, c + dc);
+        }
+    }
+    if (version >= 7) {
+        for (int i = 0; i < 6; ++i)
+            for (int j = 0; j < 3; ++j) { mark(i, n - 11 + j); mark(n - 11 + j, i); }
+    }
+
+    std::vector<int> data_bits;
+    for (int byte : interleaved)
+        for (int i = 0; i < 8; ++i) data_bits.push_back((byte >> (7 - i)) & 1);
+
+    int ec_bits = use_L ? 0b01 : 0b00;
+    std::vector<std::vector<int>> best;
+    int best_score = 1000000000;
+
+    for (int mask = 0; mask < 8; ++mask) {
+        std::vector<std::vector<int>> grid(static_cast<size_t>(n), std::vector<int>(static_cast<size_t>(n), 0));
+        auto fill_finder = [&](int r0, int c0) {
+            for (int r = 0; r < 7; ++r)
+                for (int c = 0; c < 7; ++c)
+                    grid[r0 + r][c0 + c] = (r == 0 || r == 6 || c == 0 || c == 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4)) ? 1 : 0;
+        };
+        for (int i = 8; i < n - 8; ++i) {
+            grid[6][i] = (i % 2 == 0) ? 1 : 0;
+            grid[i][6] = (i % 2 == 0) ? 1 : 0;
+        }
+        fill_finder(0, 0);
+        fill_finder(0, n - 7);
+        fill_finder(n - 7, 0);
+        grid[n - 8][8] = 1;
+        for (int r : aligns) {
+            for (int c : aligns) {
+                if ((r < 9 && c < 9) || (r < 9 && c > n - 10) || (r > n - 10 && c < 9)) continue;
+                for (int dr = -2; dr <= 2; ++dr)
+                    for (int dc = -2; dc <= 2; ++dc) {
+                        int rr = r + dr, cc = c + dc;
+                        if (rr >= 0 && rr < n && cc >= 0 && cc < n) {
+                            int m = std::max(std::abs(dr), std::abs(dc));
+                            grid[rr][cc] = (m == 0 || m == 2) ? 1 : 0;
+                        }
+                    }
+            }
+        }
+        if (version >= 7) {
+            int vbits = version << 12;
+            int v = vbits;
+            for (int i = 17; i >= 12; --i) if (v >> i) v ^= (0x1F25 << (i - 12));
+            vbits |= v;
+            int k = 0;
+            for (int i = 0; i < 6; ++i)
+                for (int j = 0; j < 3; ++j) {
+                    int b = (vbits >> k++) & 1;
+                    grid[i][n - 11 + j] = b;
+                    grid[n - 11 + j][i] = b;
+                }
+        }
+
+        size_t idx = 0;
+        bool upward = true;
+        for (int col = n - 1; col > 0; col -= 2) {
+            if (col == 6) --col;
+            for (int step = 0; step < n; ++step) {
+                int r = upward ? (n - 1 - step) : step;
+                for (int dc = 0; dc >= -1; --dc) {
+                    int c = col + dc;
+                    if (res[r][c]) continue;
+                    int bit = (idx < data_bits.size()) ? data_bits[idx++] : 0;
+                    bool m = false;
+                    switch (mask) {
+                        case 0: m = ((r + c) % 2 == 0); break;
+                        case 1: m = (r % 2 == 0); break;
+                        case 2: m = (c % 3 == 0); break;
+                        case 3: m = ((r + c) % 3 == 0); break;
+                        case 4: m = (((r / 2) + (c / 3)) % 2 == 0); break;
+                        case 5: m = (((r * c) % 2) + ((r * c) % 3) == 0); break;
+                        case 6: m = ((((r * c) % 2) + ((r * c) % 3)) % 2 == 0); break;
+                        default: m = ((((r + c) % 2) + ((r * c) % 3)) % 2 == 0); break;
+                    }
+                    grid[r][c] = bit ^ (m ? 1 : 0);
+                }
+            }
+            upward = !upward;
+        }
+
+        int fdata = (ec_bits << 3) | mask;
+        int fraw = fdata << 10;
+        int fv = fraw;
+        for (int i = 14; i >= 10; --i) if (fv >> i) fv ^= (0x537 << (i - 10));
+        int fbits = (fraw | fv) ^ 0x5412;
+        const std::pair<int, int> order_a[15] = {
+            {0,8},{1,8},{2,8},{3,8},{4,8},{5,8},{7,8},{8,8},
+            {8,7},{8,5},{8,4},{8,3},{8,2},{8,1},{8,0}
+        };
+        for (int i = 0; i < 15; ++i) {
+            int b = (fbits >> i) & 1;
+            grid[order_a[i].first][order_a[i].second] = b;
+            if (i < 8) grid[8][n - 1 - i] = b;
+            else grid[n - 15 + i][8] = b;
+        }
+
+        int score = 0;
+        for (int r = 0; r < n; ++r) {
+            int run = 1;
+            for (int c = 1; c < n; ++c) {
+                if (grid[r][c] == grid[r][c - 1]) ++run;
+                else { if (run >= 5) score += 3 + (run - 5); run = 1; }
+            }
+            if (run >= 5) score += 3 + (run - 5);
+        }
+        for (int c = 0; c < n; ++c) {
+            int run = 1;
+            for (int r = 1; r < n; ++r) {
+                if (grid[r][c] == grid[r - 1][c]) ++run;
+                else { if (run >= 5) score += 3 + (run - 5); run = 1; }
+            }
+            if (run >= 5) score += 3 + (run - 5);
+        }
+        for (int r = 0; r < n - 1; ++r)
+            for (int c = 0; c < n - 1; ++c)
+                if (grid[r][c] == grid[r][c+1] && grid[r][c] == grid[r+1][c] && grid[r][c] == grid[r+1][c+1])
+                    score += 3;
+
+        if (score < best_score) {
+            best_score = score;
+            best = std::move(grid);
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+json pairing_code_json(bool refresh) {
+    std::lock_guard<std::mutex> lk(g_pair_mutex);
+    double now = now_unix_seconds();
+    if (refresh || g_pair_code.empty() || now >= g_pair_expires_at) {
+        std::string hex = net::random_hex(4);
+        uint32_t v = 0;
+        for (char c : hex) {
+            v = (v << 4) | static_cast<uint32_t>((c >= '0' && c <= '9') ? (c - '0') : (10 + std::tolower(static_cast<unsigned char>(c)) - 'a'));
+        }
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(v % 1000000u));
+        g_pair_code = buf;
+        g_pair_expires_at = now + 600.0;
+    }
+    int ttl = std::max(0, static_cast<int>(g_pair_expires_at - now));
+    return json{
+        {"code", g_pair_code},
+        {"expires_at", g_pair_expires_at},
+        {"ttl", ttl},
+    };
+}
+
+bool verify_pairing_code(const std::string& raw_code, std::string& token_out) {
+    json cfg = config::load_config();
+    if (!config::get_bool(cfg, "lan_mode", false)) {
+        return false;
+    }
+    std::string candidate;
+    for (char c : raw_code) {
+        if (std::isdigit(static_cast<unsigned char>(c))) candidate.push_back(c);
+    }
+    double now = now_unix_seconds();
+    {
+        std::lock_guard<std::mutex> lk(g_pair_mutex);
+        g_pair_failures.erase(
+            std::remove_if(g_pair_failures.begin(), g_pair_failures.end(),
+                           [now](double ts) { return ts <= now - 60.0; }),
+            g_pair_failures.end());
+        if (g_pair_failures.size() >= 10) {
+            return false;
+        }
+        if (g_pair_code.empty() || now >= g_pair_expires_at || candidate.size() != 6 || candidate != g_pair_code) {
+            g_pair_failures.push_back(now);
+            return false;
+        }
+        g_pair_code.clear();
+        g_pair_expires_at = 0.0;
+        g_pair_failures.clear();
+    }
+    token_out = ensure_lan_token(false);
+    return !token_out.empty();
+}
+
+json minillama_lan_status_json(int http_port) {
+    json cfg = config::load_config();
+    const bool enabled = config::get_bool(cfg, "lan_mode", false);
+    std::string rot = to_lower(trim(config::get_string(cfg, "lan_token_rotation", "daily")));
+    if (rot != "manual") rot = "daily";
+    const int hport = config::get_int(cfg, "https_port", 11443);
+
+    std::string tok;
+    if (enabled) {
+        tok = ensure_lan_token(false);
+    } else {
+        tok = trim(config::get_string(cfg, "lan_token"));
+    }
+
+    auto ips = detect_lan_ips();
+    std::string ip = ips.empty() ? "" : ips.front();
+    std::string mdns = detect_mdns_hostname();
+
+    std::string url_str = (!ip.empty() && enabled)
+                              ? ("http://" + ip + ":" + std::to_string(http_port) + "/" + (tok.empty() ? "" : ("?token=" + tok)))
+                              : "";
+    std::string mdns_url_str = (!mdns.empty() && enabled)
+                                   ? ("http://" + mdns + ":" + std::to_string(http_port) + "/" + (tok.empty() ? "" : ("?token=" + tok)))
+                                   : "";
+    std::string https_url_str = (!ip.empty() && enabled)
+                                    ? ("https://" + ip + ":" + std::to_string(hport) + "/" + (tok.empty() ? "" : ("?token=" + tok)))
+                                    : "";
+    std::string https_mdns_str = (!mdns.empty() && enabled)
+                                     ? ("https://" + mdns + ":" + std::to_string(hport) + "/" + (tok.empty() ? "" : ("?token=" + tok)))
+                                     : "";
+
+    double created = cfg.value("lan_token_created", 0.0);
+    json expires_val = nullptr;
+    if (enabled && rot == "daily" && created > 0.0) {
+        expires_val = created + 86400.0;
+    }
+
+    std::string ports_csv = std::to_string(http_port) + "," + std::to_string(hport);
+    json fw = {
+        {"rule", "MiniLlama LAN dashboard"},
+        {"port", std::to_string(http_port)},
+        {"ports", ports_csv},
+        {"present", true},
+#ifdef _WIN32
+        {"add", "netsh advfirewall firewall add rule name=\"MiniLlama LAN dashboard\" dir=in action=allow protocol=TCP localport=" + ports_csv + " profile=private"},
+        {"delete", "netsh advfirewall firewall delete rule name=\"MiniLlama LAN dashboard\""},
+#else
+        {"add", "sudo ufw allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp"},
+        {"delete", "sudo ufw delete allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp"},
+#endif
+    };
+
+    return json{
+        {"enabled", enabled},
+        {"bind_host", enabled ? "0.0.0.0" : "127.0.0.1"},
+        {"port", http_port},
+        {"https_port", hport},
+        {"https_active", false},
+        {"ip", ip.empty() ? json(nullptr) : json(ip)},
+        {"ips", ips},
+        {"mdns_host", mdns},
+        {"url", url_str.empty() ? json(nullptr) : json(url_str)},
+        {"mdns_url", mdns_url_str.empty() ? json(nullptr) : json(mdns_url_str)},
+        {"https_url", https_url_str.empty() ? json(nullptr) : json(https_url_str)},
+        {"https_mdns_url", https_mdns_str.empty() ? json(nullptr) : json(https_mdns_str)},
+        {"ca_installed", false},
+        {"ca_download_url", "/minillama/lan/ca.crt"},
+        {"token_set", !tok.empty()},
+        {"rotation", rot},
+        {"token_expires_at", expires_val},
+        {"firewall", fw},
+    };
+}
+
+json update_minillama_lan(int http_port, const json& patch) {
+    {
+        std::lock_guard<std::mutex> lk(g_token_mutex);
+        json cfg = config::load_config();
+        if (patch.is_object()) {
+            if (patch.contains("enabled") && patch["enabled"].is_boolean()) {
+                cfg["lan_mode"] = patch["enabled"].get<bool>();
+            }
+            if (patch.contains("rotation") && patch["rotation"].is_string()) {
+                std::string r = to_lower(trim(patch["rotation"].get<std::string>()));
+                if (r == "daily" || r == "manual") {
+                    cfg["lan_token_rotation"] = r;
+                }
+            }
+        }
+        config::save_config(cfg);
+    }
+    if (patch.is_object() && patch.value("rotate", false)) {
+        ensure_lan_token(true);
+        pairing_code_json(true);
+    } else if (patch.is_object() && patch.value("enabled", false)) {
+        ensure_lan_token(false);
+        pairing_code_json(false);
+    }
+    return minillama_lan_status_json(http_port);
+}
+
+std::string qr_svg(const std::string& text, int border) {
+    auto mat = build_qr_matrix(text.empty() ? "http://127.0.0.1:11434/" : text);
+    if (mat.empty()) {
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 120 40\"><rect width=\"120\" height=\"40\" fill=\"#fff\"/><text x=\"10\" y=\"24\" font-size=\"12\" fill=\"#111\">QR unavailable</text></svg>";
+    }
+    const int n = static_cast<int>(mat.size());
+    const int total = n + border * 2;
+    std::ostringstream svg;
+    svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " << total << " " << total
+        << "\" width=\"256\" height=\"256\" shape-rendering=\"crispEdges\">"
+        << "<rect width=\"" << total << "\" height=\"" << total << "\" fill=\"#ffffff\"/><path fill=\"#000000\" d=\"";
+    for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < n; ++c) {
+            if (mat[r][c]) {
+                svg << "M" << (c + border) << "," << (r + border) << "h1v1h-1z";
+            }
+        }
+    }
+    svg << "\"/></svg>";
+    return svg.str();
 }
 
 json pc_transfer_catalog_json() {

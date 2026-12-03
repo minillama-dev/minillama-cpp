@@ -1,6 +1,6 @@
 # MiniLlama (Native C++20)
 
-Standalone, zero-Python-dependency native C++20 runtime for MiniLlama — featuring instant startup, native DXGI/Metal/Linux hardware telemetry, a ChatGPT/Gemini-style web dashboard with a real-time available-VRAM trending model recommender, multi-threaded FP8/4-Bit/8-Bit SD checkpoint conversion, self-extracting modular GUI installers for **Windows, macOS, and Linux**, an **optional Embedded Python runtime** for Python add-ons like ComfyUI, and the companion **Android APK** (`mobile/android/`).
+Standalone, zero-Python-dependency native C++20 runtime for MiniLlama — featuring instant startup, native DXGI/Metal/Linux hardware telemetry, a modern dark studio web dashboard with a real-time available-VRAM trending model recommender, multi-threaded FP8/4-Bit/8-Bit SD checkpoint conversion, self-extracting modular GUI installers for **Windows, macOS, and Linux**, an **optional Embedded Python runtime** for Python add-ons like ComfyUI, and the companion **Android APK** (`mobile/android/`).
 
 ---
 
@@ -9,7 +9,7 @@ Standalone, zero-Python-dependency native C++20 runtime for MiniLlama — featur
 ## Features
 
 - **Single Native Binary**: Runs with zero Python or external runtime DLL dependencies (~1.7–2.7 MB across Windows, Linux, and macOS).
-- **Modern Dark Web Dashboard**: Pitch-dark obsidian & emerald-sapphire UI modeled after ChatGPT and Gemini — collapsible sidebar with instant search and floating `More` menu, centered pill composer with `+` tools popover, responsive mobile layout, and zero ads or subscription banners.
+- **Modern Dark Web Dashboard**: Pitch-dark obsidian & emerald-sapphire UI with a clean minimal studio layout — collapsible sidebar with instant search and floating `More` menu, centered pill composer with `+` tools popover, responsive mobile layout, and zero ads or subscription banners.
 - **First-Start Setup Wizard & Live Available-VRAM Recommender**:
   - Measures **real-time available (free) VRAM** on your GPU (or available RAM on Android) *before* recommending models.
   - Fetches live trending **Hugging Face** models for **LLMs (GGUF)**, **Images**, **Video**, and **Music** filtered to fit your hardware budget.

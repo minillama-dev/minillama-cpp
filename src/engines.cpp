@@ -17,6 +17,7 @@
 #endif
 
 #include "minillama/engines.hpp"
+#include "minillama/comfy.hpp"
 #include "minillama/config.hpp"
 #include "minillama/hw.hpp"
 #include "minillama/models.hpp"
@@ -26,10 +27,15 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <regex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -204,6 +210,28 @@ std::string infer_backend_from_path(const fs::path& p) {
     if (lower.find("rocm") != std::string::npos || lower.find("hip") != std::string::npos) return "rocm";
     if (lower.find("sycl") != std::string::npos) return "sycl";
     if (lower.find("cpu") != std::string::npos) return "cpu";
+
+    // Inspect sibling shared libraries next to llama-server(.exe) when folder name has no backend suffix (e.g. engine/b12927)
+    const fs::path dir = p.parent_path();
+    std::error_code ec;
+    if (!dir.empty() && fs::is_directory(dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            const std::string fn = to_lower_ascii(path_to_utf8(entry.path().filename()));
+            if (fn.find("ggml-cuda") != std::string::npos || fn.rfind("cudart64_", 0) == 0 || fn.find("libggml-cuda") != std::string::npos) {
+                return "cuda";
+            }
+            if (fn.find("ggml-vulkan") != std::string::npos || fn.find("libggml-vulkan") != std::string::npos) {
+                return "vulkan";
+            }
+            if (fn.find("ggml-hip") != std::string::npos || fn.find("ggml-rocm") != std::string::npos || fn.find("libggml-hip") != std::string::npos) {
+                return "rocm";
+            }
+            if (fn.find("ggml-sycl") != std::string::npos || fn.find("libggml-sycl") != std::string::npos) {
+                return "sycl";
+            }
+        }
+    }
 #ifdef __APPLE__
     if (lower.find("macos") != std::string::npos) return "metal";
 #endif
@@ -920,21 +948,201 @@ int pick_free_port() {
 }
 
 std::optional<fs::path> find_llama_server_binary() {
-    // Primary: config::engines_dir() (excluding ik_llama subdir)
-    if (auto found = find_llama_server_in_roots({config::engines_dir()}, true); found.has_value()) {
-        return found;
-    }
-    // Secondary compatibility location: legacy Python MiniLlama data_dir()/engine
+    // Scan both config::engines_dir() (excluding ik_llama) and config::data_dir()/engine together so the newest CUDA build wins!
     const fs::path legacy_dir = config::data_dir() / "engine";
-    if (auto found = find_llama_server_in_roots({legacy_dir}, true); found.has_value()) {
-        return found;
+    return find_llama_server_in_roots({config::engines_dir(), legacy_dir}, true);
+}
+
+std::vector<std::string> installed_llama_versions() {
+    const std::vector<fs::path> roots = {config::engines_dir(), config::data_dir() / "engine"};
+    std::set<int, std::greater<int>> build_nums;
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) continue;
+        fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+        fs::recursive_directory_iterator end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            std::error_code st_ec;
+            if (!it->is_regular_file(st_ec) || st_ec) continue;
+            const fs::path p = it->path();
+#ifdef _WIN32
+            if (to_lower_ascii(path_to_utf8(p.filename())) != "llama-server.exe") continue;
+#else
+            if (path_to_utf8(p.filename()) != "llama-server") continue;
+#endif
+            if (path_contains_ci(p, "ik_llama")) continue;
+            const int bnum = extract_build_number(path_to_utf8(p));
+            if (bnum > 0) build_nums.insert(bnum);
+        }
+    }
+    std::vector<std::string> out;
+    out.reserve(build_nums.size());
+    for (int n : build_nums) {
+        out.push_back("b" + std::to_string(n));
+    }
+    return out;
+}
+
+json llama_engines_status_json() {
+    auto versions = installed_llama_versions();
+    if (versions.empty()) {
+        if (auto bin = find_llama_server_binary(); bin.has_value()) {
+            std::string v = infer_version_from_path(*bin);
+            if (v.empty()) v = "installed";
+            versions.push_back(v);
+        }
+    }
+    return json{
+        {"current", versions.empty() ? json(nullptr) : json(versions.front())},
+        {"installed", versions},
+        {"keep", 2},
+    };
+}
+
+std::optional<fs::path> find_strata_binary() {
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+#ifdef _WIN32
+    if (const char* lad = std::getenv("LOCALAPPDATA"); lad && *lad) {
+        fs::path bin_dir = utf8_to_path(lad) / "Strata" / "terminal" / "current" / "bin";
+        candidates.push_back(bin_dir / "strata.exe");
+        candidates.push_back(bin_dir / "strata.cmd");
+        candidates.push_back(bin_dir / "strata.bat");
+    }
+    candidates.push_back(config::engines_dir() / "strata" / "strata.exe");
+    candidates.push_back(config::engines_dir() / "strata" / "strata.cmd");
+#else
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        candidates.push_back(utf8_to_path(home) / ".local" / "bin" / "strata");
+        candidates.push_back(utf8_to_path(home) / ".local" / "share" / "Strata" / "terminal" / "current" / "bin" / "strata");
+    }
+    candidates.push_back(config::engines_dir() / "strata" / "strata");
+#endif
+    for (const auto& c : candidates) {
+        if (!c.empty() && fs::is_regular_file(c, ec)) {
+            return c;
+        }
     }
     return std::nullopt;
 }
 
+namespace {
+
+json read_engine_support_cache() {
+    std::error_code ec;
+    fs::path p = config::data_dir() / "engine_support.json";
+    if (!fs::is_regular_file(p, ec)) return json::object();
+    std::ifstream ifs(p);
+    if (!ifs) return json::object();
+    json d = json::parse(ifs, nullptr, false);
+    return d.is_object() ? d : json::object();
+}
+
+void write_engine_support_cache(const json& d) {
+    std::error_code ec;
+    fs::path p = config::data_dir() / "engine_support.json";
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (ofs) ofs << d.dump(2);
+}
+
+std::set<std::string> strata_supported_arches() {
+    std::set<std::string> arches = {"hy4", "hy4flash", "inkling2", "inkling2_loop", "qwen35moe", "qwen4exp"};
+    json c = read_engine_support_cache();
+    if (c.contains("strata") && c["strata"].is_object() && c["strata"].contains("arches") && c["strata"]["arches"].is_array()) {
+        for (const auto& it : c["strata"]["arches"]) {
+            if (it.is_string()) arches.insert(to_lower_ascii(it.get<std::string>()));
+        }
+    }
+    return arches;
+}
+
+std::string read_small_text_file(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return {};
+    std::ifstream ifs(p);
+    if (!ifs) return {};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return trim(oss.str());
+}
+
+} // namespace
+
+std::string strata_version() {
+    auto exe_opt = find_strata_binary();
+    if (!exe_opt.has_value()) return {};
+    const fs::path cur_dir = exe_opt->parent_path().parent_path();
+    std::string v_txt = read_small_text_file(cur_dir / "VERSION");
+    if (!v_txt.empty()) {
+        return starts_with_ci(v_txt, "v") ? v_txt : ("v" + v_txt);
+    }
+    std::string pkg_txt = read_small_text_file(cur_dir / "package.json");
+    if (!pkg_txt.empty()) {
+        json pj = json::parse(pkg_txt, nullptr, false);
+        if (pj.is_object() && pj.contains("version") && pj["version"].is_string()) {
+            std::string pv = trim(pj["version"].get<std::string>());
+            if (!pv.empty()) return starts_with_ci(pv, "v") ? pv : ("v" + pv);
+        }
+    }
+    json cache = read_engine_support_cache();
+    if (cache.contains("_installed") && cache["_installed"].is_object() &&
+        cache["_installed"].contains("strata") && cache["_installed"]["strata"].is_string()) {
+        std::string cv = trim(cache["_installed"]["strata"].get<std::string>());
+        if (!cv.empty()) return cv;
+    }
+#ifdef _WIN32
+    static std::mutex ver_mu;
+    static std::string cached_ver;
+    {
+        std::lock_guard<std::mutex> lk(ver_mu);
+        if (!cached_ver.empty()) return cached_ver;
+    }
+    // Run `cmd.exe /c "<strata>" --version` once to capture live version
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE h_r = nullptr, h_w = nullptr;
+    if (CreatePipe(&h_r, &h_w, &sa, 0)) {
+        SetHandleInformation(h_r, HANDLE_FLAG_INHERIT, 0);
+        std::wstring cmdline = L"cmd.exe /d /s /c \"\"" + exe_opt->wstring() + L"\" --version\"";
+        std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
+        buf.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = h_w;
+        si.hStdError = h_w;
+        si.hStdInput = INVALID_HANDLE_VALUE;
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(h_w);
+        std::string out;
+        if (ok) {
+            char cbuf[512];
+            DWORD n = 0;
+            while (ReadFile(h_r, cbuf, sizeof(cbuf), &n, nullptr) && n > 0) out.append(cbuf, n);
+            WaitForSingleObject(pi.hProcess, 8000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(h_r);
+        std::smatch m;
+        std::regex re_v(R"(strata\s+v?(\d+(?:\.\d+)+))", std::regex::icase);
+        if (std::regex_search(out, m, re_v)) {
+            std::string res = "v" + m[1].str();
+            std::lock_guard<std::mutex> lk(ver_mu);
+            cached_ver = res;
+            return res;
+        }
+    }
+#endif
+    return "installed";
+}
+
 std::vector<EngineBinary> list_engines() {
     EngineBinary llama_eng;
-    llama_eng.id = "llama.cpp";
+    llama_eng.id = "llamacpp";
     llama_eng.name = "llama.cpp";
 
     EngineBinary strata_eng;
@@ -953,7 +1161,15 @@ std::vector<EngineBinary> list_engines() {
         llama_eng.installed = true;
         llama_eng.binary_path = *llama_bin;
         llama_eng.backend = infer_backend_from_path(*llama_bin);
-        llama_eng.version = infer_version_from_path(*llama_bin);
+        auto vers = installed_llama_versions();
+        llama_eng.version = !vers.empty() ? vers.front() : infer_version_from_path(*llama_bin);
+    }
+
+    if (auto st_bin = find_strata_binary(); st_bin.has_value()) {
+        strata_eng.installed = true;
+        strata_eng.binary_path = *st_bin;
+        strata_eng.backend = hw::detect_system(false).recommended_backend;
+        strata_eng.version = strata_version();
     }
 
     const fs::path root = config::engines_dir();
@@ -1224,6 +1440,266 @@ bool install_llama_cpp(const std::string& backend_pref, std::string* error_out) 
     return true;
 }
 
+namespace {
+
+std::mutex g_upd_mutex;
+bool g_upd_running = false;
+json g_upd_state = {
+    {"state", "idle"},
+    {"current_engine", nullptr},
+    {"tag", nullptr},
+    {"progress", 0},
+    {"message", ""},
+    {"removed", json::array()},
+    {"results", json::object()},
+    {"error", nullptr},
+};
+
+std::string norm_ver_cmp(std::string s) {
+    s = to_lower_ascii(trim(s));
+    if (s.size() > 1 && s[0] == 'v' && std::isdigit(static_cast<unsigned char>(s[1]))) {
+        s.erase(s.begin());
+    }
+    return s;
+}
+
+std::string detect_comfy_version_str() {
+    auto cs = comfy::comfy_status_json();
+    if (!cs.value("installed", false)) return {};
+    fs::path rdir = utf8_to_path(cs.value("comfy_dir", ""));
+    std::string vf = read_small_text_file(rdir / "comfyui_version.py");
+    if (!vf.empty()) {
+        std::smatch m;
+        std::regex re_cv(R"(__version__\s*=\s*['"]([^'"]+)['"])");
+        if (std::regex_search(vf, m, re_cv)) {
+            std::string v = trim(m[1].str());
+            if (!v.empty()) return starts_with_ci(v, "v") ? v : ("v" + v);
+        }
+    }
+    json cache = read_engine_support_cache();
+    if (cache.contains("_installed") && cache["_installed"].is_object() &&
+        cache["_installed"].contains("comfyui") && cache["_installed"]["comfyui"].is_string()) {
+        std::string cv = trim(cache["_installed"]["comfyui"].get<std::string>());
+        if (!cv.empty()) return cv;
+    }
+    return "portable";
+}
+
+std::string query_github_latest_tag(const std::string& repo) {
+    const std::map<std::string, std::string> gh_headers = {
+        {"Accept", "application/vnd.github+json"},
+        {"User-Agent", std::string("MiniLlama/") + config::kVersion}
+    };
+    if (repo == "ggml-org/llama.cpp") {
+        auto r = net::http_get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", gh_headers, 15000);
+        if (!r.ok()) return {};
+        json arr = json::parse(r.body, nullptr, false);
+        if (!arr.is_array()) return {};
+        int best_b = -1;
+        std::string best_tag;
+        for (const auto& rel : arr) {
+            if (!rel.is_object() || rel.value("draft", false)) continue;
+            std::string t = rel.value("tag_name", "");
+            int bn = extract_build_number(t);
+            if (bn > best_b) {
+                best_b = bn;
+                best_tag = t;
+            }
+        }
+        return best_tag;
+    }
+    auto r = net::http_get("https://api.github.com/repos/" + repo + "/releases/latest", gh_headers, 15000);
+    if (!r.ok()) return {};
+    json rel = json::parse(r.body, nullptr, false);
+    if (rel.is_object() && rel.contains("tag_name") && rel["tag_name"].is_string()) {
+        return trim(rel["tag_name"].get<std::string>());
+    }
+    return {};
+}
+
+bool tcp_port_open_local(int port) {
+    if (port <= 0) return false;
+    auto r = net::http_get("http://127.0.0.1:" + std::to_string(port) + "/v1/models", {}, 800);
+    return r.status > 0;
+}
+
+} // namespace
+
+std::string auto_update_mode() {
+    json cfg = config::load_config();
+    std::string m = to_lower_ascii(trim(config::get_string(cfg, "auto_update_engines", "check")));
+    if (m != "off" && m != "check" && m != "auto") m = "check";
+    return m;
+}
+
+std::string set_auto_update_mode(const std::string& mode) {
+    std::string m = to_lower_ascii(trim(mode));
+    if (m != "off" && m != "check" && m != "auto") {
+        return "";
+    }
+    json cfg = config::load_config();
+    cfg["auto_update_engines"] = m;
+    config::save_config(cfg);
+    return m;
+}
+
+json engine_update_state_json() {
+    std::lock_guard<std::mutex> lk(g_upd_mutex);
+    return g_upd_state;
+}
+
+json all_engines_status_json(bool online) {
+    json cache = read_engine_support_cache();
+    json latest_map = (cache.contains("_latest") && cache["_latest"].is_object()) ? cache["_latest"] : json::object();
+
+    if (online) {
+        const std::pair<const char*, const char*> repos[] = {
+            {"llamacpp", "ggml-org/llama.cpp"},
+            {"strata", "Niko1221/Strata"},
+            {"koboldcpp", "LostRuins/koboldcpp"},
+            {"ik_llama", "Thireus/ik_llama.cpp"},
+            {"comfyui", "comfyanonymous/ComfyUI"},
+        };
+        bool changed = false;
+        for (const auto& [eid, repo] : repos) {
+            std::string tag = query_github_latest_tag(repo);
+            if (!tag.empty()) {
+                latest_map[eid] = tag;
+                changed = true;
+            }
+        }
+        if (changed) {
+            cache["_latest"] = latest_map;
+            write_engine_support_cache(cache);
+        }
+    }
+
+    auto get_lat = [&](const std::string& k) -> std::string {
+        if (latest_map.is_object() && latest_map.contains(k) && latest_map[k].is_string()) {
+            return latest_map[k].get<std::string>();
+        }
+        return {};
+    };
+
+    json rows = json::array();
+    for (const auto& e : list_engines()) {
+        std::string eid = (e.id == "llama.cpp") ? "llamacpp" : e.id;
+        std::string ver = e.installed ? e.version : "";
+        std::string latest = get_lat(eid);
+        bool upd = false;
+        if (e.installed && !ver.empty() && !latest.empty()) {
+            if (eid == "llamacpp") {
+                int vn = extract_build_number(ver);
+                int ln = extract_build_number(latest);
+                upd = (vn > 0 && ln > 0) ? (ln > vn) : (norm_ver_cmp(latest) != norm_ver_cmp(ver));
+            } else {
+                upd = (norm_ver_cmp(latest) != norm_ver_cmp(ver));
+            }
+        }
+        rows.push_back(json{
+            {"id", eid},
+            {"name", e.name},
+            {"installed", e.installed},
+            {"version", ver.empty() ? json(nullptr) : json(ver)},
+            {"latest", latest.empty() ? json(nullptr) : json(latest)},
+            {"update_available", upd},
+            {"kind", "llm"},
+            {"can_update", true},
+            {"online", online},
+        });
+    }
+
+    auto cs = comfy::comfy_status_json();
+    bool comfy_inst = cs.value("installed", false);
+    std::string comfy_ver = comfy_inst ? detect_comfy_version_str() : "";
+    std::string comfy_lat = get_lat("comfyui");
+    std::string comfy_dir_s = (cs.contains("comfy_dir") && cs["comfy_dir"].is_string()) ? cs["comfy_dir"].get<std::string>() : "";
+    fs::path comfy_dir = utf8_to_path(comfy_dir_s);
+    std::error_code ec;
+    bool has_git = comfy_inst && fs::exists(comfy_dir / ".git", ec);
+    bool comfy_upd = comfy_inst && !comfy_ver.empty() && comfy_ver != "portable" &&
+                     !comfy_lat.empty() && (norm_ver_cmp(comfy_lat) != norm_ver_cmp(comfy_ver));
+    rows.push_back(json{
+        {"id", "comfyui"},
+        {"name", "ComfyUI"},
+        {"installed", comfy_inst},
+        {"version", comfy_ver.empty() ? json(nullptr) : json(comfy_ver)},
+        {"latest", comfy_lat.empty() ? json(nullptr) : json(comfy_lat)},
+        {"update_available", comfy_upd},
+        {"kind", "media"},
+        {"can_update", has_git},
+        {"portable", comfy_inst && !has_git},
+        {"online", online},
+    });
+
+    return json{
+        {"engines", rows},
+        {"auto_update", auto_update_mode()},
+        {"update", engine_update_state_json()},
+    };
+}
+
+json start_engine_update(const std::string& engine_id) {
+    std::string target = to_lower_ascii(trim(engine_id));
+    if (target.empty() || target == "llama.cpp") target = "llamacpp";
+    {
+        std::lock_guard<std::mutex> lk(g_upd_mutex);
+        if (g_upd_running) {
+            return g_upd_state;
+        }
+        g_upd_running = true;
+        g_upd_state = {
+            {"state", "running"},
+            {"current_engine", target},
+            {"tag", nullptr},
+            {"progress", 10},
+            {"message", "Checking & updating " + target + "..."},
+            {"removed", json::array()},
+            {"results", json::object()},
+            {"error", nullptr},
+        };
+    }
+
+    std::thread([target]() {
+        bool ok = true;
+        std::string err_msg;
+        std::string installed_tag;
+        if (target == "llamacpp" || target == "all") {
+            {
+                std::lock_guard<std::mutex> lk(g_upd_mutex);
+                g_upd_state["progress"] = 35;
+                g_upd_state["message"] = "Checking/installing latest llama.cpp...";
+            }
+            if (!install_llama_cpp("auto", &err_msg)) {
+                ok = false;
+            } else {
+                auto vers = installed_llama_versions();
+                if (!vers.empty()) installed_tag = vers.front();
+            }
+        }
+        if (ok && target == "comfyui") {
+            std::string cerr;
+            comfy::start_comfy_install(&cerr);
+        }
+        std::lock_guard<std::mutex> lk(g_upd_mutex);
+        g_upd_running = false;
+        if (ok) {
+            g_upd_state["state"] = (target == "llamacpp") ? "ready" : "done";
+            g_upd_state["tag"] = installed_tag.empty() ? json("latest") : json(installed_tag);
+            g_upd_state["progress"] = 100;
+            g_upd_state["message"] = "Engine update complete" + (installed_tag.empty() ? "" : (" (" + installed_tag + ")"));
+            g_upd_state["error"] = nullptr;
+        } else {
+            g_upd_state["state"] = "error";
+            g_upd_state["progress"] = 0;
+            g_upd_state["message"] = err_msg.empty() ? "Engine update failed" : err_msg;
+            g_upd_state["error"] = err_msg.empty() ? "Engine update failed" : err_msg;
+        }
+    }).detach();
+
+    return engine_update_state_json();
+}
+
 EngineManager::EngineManager() = default;
 
 EngineManager::~EngineManager() {
@@ -1231,32 +1707,64 @@ EngineManager::~EngineManager() {
 }
 
 void EngineManager::stop() {
-    std::lock_guard<std::mutex> lock(mu_);
+    bool was_strata = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        was_strata = strata_detached_;
 #ifdef _WIN32
-    if (process_handle_ != nullptr) {
-        HANDLE h = static_cast<HANDLE>(process_handle_);
-        if (is_process_alive(h)) {
-            TerminateProcess(h, 0);
-            WaitForSingleObject(h, 3000);
+        if (process_handle_ != nullptr) {
+            HANDLE h = static_cast<HANDLE>(process_handle_);
+            if (is_process_alive(h)) {
+                TerminateProcess(h, 0);
+                WaitForSingleObject(h, 3000);
+            }
+            CloseHandle(h);
+            process_handle_ = nullptr;
         }
-        CloseHandle(h);
-        process_handle_ = nullptr;
-    }
 #else
-    if (process_pid_ != 0) {
-        terminate_posix_process(process_pid_, 3000);
-    }
-    process_handle_ = nullptr;
+        if (process_pid_ != 0) {
+            terminate_posix_process(process_pid_, 3000);
+        }
+        process_handle_ = nullptr;
 #endif
-    process_pid_ = 0;
-    port_ = 0;
-    active_model_.clear();
-    active_model_path_.clear();
-    active_mmproj_path_.clear();
-    active_backend_.clear();
-    active_ctx_ = 0;
-    state_ = "idle";
-    last_error_.clear();
+        strata_detached_ = false;
+        process_pid_ = 0;
+        port_ = 0;
+        active_engine_id_ = "llamacpp";
+        active_engine_name_ = "llama.cpp";
+        active_model_.clear();
+        active_model_path_.clear();
+        active_mmproj_path_.clear();
+        active_backend_.clear();
+        active_arch_.clear();
+        active_size_bytes_ = 0;
+        active_ctx_ = 0;
+        active_max_ctx_ = 0;
+        active_is_moe_ = false;
+        active_vision_ = false;
+        state_ = "idle";
+        last_error_.clear();
+    }
+
+    if (was_strata) {
+        if (auto st_exe = find_strata_binary(); st_exe.has_value()) {
+#ifdef _WIN32
+            std::wstring cmdline = L"cmd.exe /d /s /c \"\"" + st_exe->wstring() + L"\" launch --stop\"";
+            std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
+            buf.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 15000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+#endif
+        }
+    }
 }
 
 bool EngineManager::load_model(const std::string& model_name,
@@ -1279,23 +1787,31 @@ bool EngineManager::load_model(const std::string& model_name,
     }
     const models::ModelInfo& model = *model_opt;
 
-    const auto exe_opt = find_llama_server_binary();
-    if (!exe_opt.has_value()) {
-#ifdef _WIN32
-        return fail("llama-server.exe not found in engines directory; install llama.cpp first");
-#else
-        return fail("llama-server not found in engines directory; install llama.cpp first");
-#endif
-    }
-    const fs::path llama_exe = *exe_opt;
+    // Free ComfyUI VRAM before loading an LLM ("only one model type loaded at a time")
+    comfy::free_comfy_memory();
 
-    const int effective_ctx = (ctx_size > 0)
-                                  ? ctx_size
-                                  : (model.context_length > 0 ? std::min(model.context_length, 8192) : 4096);
-    const std::string backend = infer_backend_from_path(llama_exe);
-
-    // Terminate any previous llama-server instance cleanly.
+    // Terminate any previous LLM instance cleanly.
     stop();
+
+    const json cfg = config::load_config();
+    std::string profile = to_lower_ascii(trim(config::get_string(cfg, "performance_profile", "turbo")));
+    if (profile != "turbo" && profile != "balanced" && profile != "ram_safe") profile = "turbo";
+
+    const int max_ctx = model.context_length > 0 ? model.context_length : 8192;
+    const int effective_ctx = (ctx_size > 0) ? ctx_size : max_ctx;
+
+    const std::string low_arch = to_lower_ascii(model.arch);
+    const std::string low_name = to_lower_ascii(model.name);
+    const bool is_moe = (low_arch.find("moe") != std::string::npos) ||
+                        (low_arch.find("exp") != std::string::npos) ||
+                        (low_name.find("-a3b") != std::string::npos) ||
+                        (low_name.find("-moe") != std::string::npos);
+
+    std::string chosen_engine = "llamacpp";
+    if (cfg.contains("engine_choice") && cfg["engine_choice"].is_object() &&
+        cfg["engine_choice"].contains(model.name) && cfg["engine_choice"][model.name].is_string()) {
+        chosen_engine = to_lower_ascii(trim(cfg["engine_choice"][model.name].get<std::string>()));
+    }
 
     const int bind_port = pick_free_port();
     if (bind_port <= 0) {
@@ -1305,11 +1821,154 @@ bool EngineManager::load_model(const std::string& model_name,
     std::error_code mm_ec;
     const bool has_mmproj = !model.mmproj.empty() && fs::exists(model.mmproj, mm_ec) && !mm_ec;
 
-    // Redirect stdout/stderr to logs_dir()/llama-server.log so pipes never stall and output is preserved.
     std::error_code log_ec;
     const fs::path logs_path = config::logs_dir();
     fs::create_directories(logs_path, log_ec);
+
+    // Check if Strata is selected, installed, and supports this model architecture
+#ifdef _WIN32
+    if (chosen_engine == "strata") {
+        auto st_bin = find_strata_binary();
+        auto st_arches = strata_supported_arches();
+        if (st_bin.has_value() && st_arches.count(low_arch) > 0) {
+            std::string kv = "fp16";
+            if (profile == "ram_safe") kv = "q4_0";
+            else if (profile == "balanced") kv = "int8";
+            auto sys = hw::detect_system(false);
+
+            std::vector<std::wstring> st_args;
+            st_args.push_back(L"cmd.exe");
+            st_args.push_back(L"/d");
+            st_args.push_back(L"/s");
+            st_args.push_back(L"/c");
+
+            std::wstring inner = quote_win32_arg(st_bin->wstring()) +
+                L" launch --model-path " + quote_win32_arg(model.path.wstring()) +
+                L" --custom-label " + quote_win32_arg(utf8_to_wide(model.name)) +
+                L" --context " + std::to_wstring(effective_ctx) +
+                L" --kv " + utf8_to_wide(kv) +
+                L" --access local --port " + std::to_wstring(bind_port) +
+                L" --no-api-key --no-tui --yes --restart" +
+                L" --set STRATA_ROUTE_TAIL_SKIP=0 --set STRATA_ROUTE_PRIOR=0";
+
+            if (sys.gpus.size() > 1) {
+                std::wstring roles;
+                for (size_t gi = 0; gi < sys.gpus.size(); ++gi) {
+                    if (gi > 0) roles += L",";
+                    roles += std::to_wstring(gi) + (gi == 0 ? L"=main" : L"=helper");
+                }
+                inner += L" --gpu-roles " + roles;
+            } else if (!sys.gpus.empty()) {
+                inner += L" --gpu 0";
+            }
+
+            std::wstring cmdline = L"cmd.exe /d /s /c \"" + inner + L"\"";
+            std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
+            cmd_buf.push_back(L'\0');
+
+            const fs::path st_log = logs_path / "strata.log";
+            SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+            HANDLE h_log = CreateFileW(st_log.wstring().c_str(), FILE_APPEND_DATA,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            if (h_log != INVALID_HANDLE_VALUE) {
+                si.dwFlags |= STARTF_USESTDHANDLES;
+                si.hStdOutput = h_log;
+                si.hStdError = h_log;
+                si.hStdInput = INVALID_HANDLE_VALUE;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                port_ = bind_port;
+                strata_detached_ = true;
+                active_engine_id_ = "strata";
+                active_engine_name_ = "Strata";
+                active_model_ = model.name;
+                active_model_path_ = path_to_utf8(model.path);
+                active_mmproj_path_.clear();
+                active_backend_ = sys.recommended_backend;
+                active_arch_ = model.arch;
+                active_size_bytes_ = model.size_bytes;
+                active_ctx_ = effective_ctx;
+                active_max_ctx_ = max_ctx;
+                active_is_moe_ = is_moe;
+                active_vision_ = has_mmproj;
+                active_profile_ = profile;
+                state_ = "loading";
+                last_error_.clear();
+            }
+
+            PROCESS_INFORMATION pi{};
+            BOOL created = CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr,
+                                          h_log != INVALID_HANDLE_VALUE ? TRUE : FALSE,
+                                          CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+            if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
+            if (created) {
+                CloseHandle(pi.hThread);
+                WaitForSingleObject(pi.hProcess, 180000);
+                DWORD ec_code = 1;
+                GetExitCodeProcess(pi.hProcess, &ec_code);
+                CloseHandle(pi.hProcess);
+                if (ec_code == 0) {
+                    const std::string st_health = "http://127.0.0.1:" + std::to_string(bind_port) + "/v1/models";
+                    for (int attempt = 0; attempt < 120; ++attempt) {
+                        auto r = net::http_get(st_health, {}, 1500);
+                        if (r.status == 200) {
+                            std::lock_guard<std::mutex> lock(mu_);
+                            state_ = "ready";
+                            config::log_info("engines", "Strata is ready for " + model.name + " on port " + std::to_string(bind_port));
+                            return true;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    }
+                }
+            }
+            config::log_warn("engines", "Strata failed to start " + model.name + "; falling back to llama.cpp");
+            stop();
+        }
+    }
+#endif
+
+    const auto exe_opt = find_llama_server_binary();
+    if (!exe_opt.has_value()) {
+#ifdef _WIN32
+        return fail("llama-server.exe not found in engines directory; install llama.cpp first");
+#else
+        return fail("llama-server not found in engines directory; install llama.cpp first");
+#endif
+    }
+    const fs::path llama_exe = *exe_opt;
+    const std::string backend = infer_backend_from_path(llama_exe);
     const fs::path log_file = logs_path / "llama-server.log";
+
+    std::string kv_cache = "f16";
+    if (profile == "balanced") kv_cache = "q8_0";
+    else if (profile == "ram_safe") kv_cache = "q4_0";
+
+    std::vector<std::string> perf_flags = {"--cache-type-k", kv_cache, "--cache-type-v", kv_cache, "--metrics"};
+    if (profile == "ram_safe") {
+        perf_flags.push_back("--no-kv-offload");
+    }
+    if (int th = config::get_int(cfg, "threads", 0); th >= 1 && th <= 256) {
+        perf_flags.push_back("-t");
+        perf_flags.push_back(std::to_string(th));
+    }
+    if (int tb = config::get_int(cfg, "threads_batch", 0); tb >= 1 && tb <= 256) {
+        perf_flags.push_back("-tb");
+        perf_flags.push_back(std::to_string(tb));
+    }
+    if (int bs = config::get_int(cfg, "batch_size", 0); bs >= 32 && bs <= 32768) {
+        perf_flags.push_back("-b");
+        perf_flags.push_back(std::to_string(bs));
+    }
+    if (int ub = config::get_int(cfg, "ubatch_size", 0); ub >= 16 && ub <= 8192) {
+        perf_flags.push_back("-ub");
+        perf_flags.push_back(std::to_string(ub));
+    }
 
 #ifdef _WIN32
     std::vector<std::wstring> argv;
@@ -1325,6 +1984,11 @@ bool EngineManager::load_model(const std::string& model_name,
     argv.push_back(L"--port");
     argv.push_back(std::to_wstring(bind_port));
     argv.push_back(L"--no-webui");
+    argv.push_back(L"--jinja");
+
+    for (const auto& pf : perf_flags) {
+        argv.push_back(utf8_to_wide(pf));
+    }
 
     if (has_mmproj) {
         argv.push_back(L"--mmproj");
@@ -1405,11 +2069,20 @@ bool EngineManager::load_model(const std::string& model_name,
         process_handle_ = launched;
         process_pid_ = static_cast<uint32_t>(pi.dwProcessId);
         port_ = bind_port;
+        strata_detached_ = false;
+        active_engine_id_ = "llamacpp";
+        active_engine_name_ = "llama.cpp";
         active_model_ = model.name;
         active_model_path_ = path_to_utf8(model.path);
         active_mmproj_path_ = has_mmproj ? path_to_utf8(model.mmproj) : std::string();
         active_backend_ = backend;
+        active_arch_ = model.arch;
+        active_size_bytes_ = model.size_bytes;
         active_ctx_ = effective_ctx;
+        active_max_ctx_ = max_ctx;
+        active_is_moe_ = is_moe;
+        active_vision_ = has_mmproj;
+        active_profile_ = profile;
         state_ = "loading";
         last_error_.clear();
     }
@@ -1417,9 +2090,9 @@ bool EngineManager::load_model(const std::string& model_name,
     config::log_info("engines", "Started llama-server (PID " + std::to_string(pi.dwProcessId) +
                      ") for " + model.name + " on 127.0.0.1:" + std::to_string(bind_port));
 
-    // Poll http://127.0.0.1:<port>/health until HTTP 200 (up to 60s) or process exit.
+    // Poll http://127.0.0.1:<port>/health until HTTP 200 (up to 120s) or process exit.
     const std::string health_url = "http://127.0.0.1:" + std::to_string(bind_port) + "/health";
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
 
     while (std::chrono::steady_clock::now() < deadline) {
         {
@@ -1458,7 +2131,7 @@ bool EngineManager::load_model(const std::string& model_name,
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 
-    // Timed out after 60s — clean up child process.
+    // Timed out — clean up child process.
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (process_handle_ == launched) {
@@ -1471,12 +2144,12 @@ bool EngineManager::load_model(const std::string& model_name,
             process_pid_ = 0;
             port_ = 0;
             state_ = "error";
-            last_error_ = "Timed out waiting for llama-server /health (60s)";
+            last_error_ = "Timed out waiting for llama-server /health (120s)";
         }
     }
 
-    if (error_out) *error_out = "Timed out waiting for llama-server /health (60s)";
-    config::log_error("engines", "Timed out waiting for llama-server /health (60s)");
+    if (error_out) *error_out = "Timed out waiting for llama-server /health (120s)";
+    config::log_error("engines", "Timed out waiting for llama-server /health (120s)");
     return false;
 #else
     if (::access(llama_exe.c_str(), X_OK) != 0) {
@@ -1496,6 +2169,11 @@ bool EngineManager::load_model(const std::string& model_name,
     argv_storage.push_back("--port");
     argv_storage.push_back(std::to_string(bind_port));
     argv_storage.push_back("--no-webui");
+    argv_storage.push_back("--jinja");
+
+    for (const auto& pf : perf_flags) {
+        argv_storage.push_back(pf);
+    }
 
     if (has_mmproj) {
         argv_storage.push_back("--mmproj");
@@ -1549,11 +2227,20 @@ bool EngineManager::load_model(const std::string& model_name,
         process_handle_ = nullptr;
         process_pid_ = launched_pid;
         port_ = bind_port;
+        strata_detached_ = false;
+        active_engine_id_ = "llamacpp";
+        active_engine_name_ = "llama.cpp";
         active_model_ = model.name;
         active_model_path_ = path_to_utf8(model.path);
         active_mmproj_path_ = has_mmproj ? path_to_utf8(model.mmproj) : std::string();
         active_backend_ = backend;
+        active_arch_ = model.arch;
+        active_size_bytes_ = model.size_bytes;
         active_ctx_ = effective_ctx;
+        active_max_ctx_ = max_ctx;
+        active_is_moe_ = is_moe;
+        active_vision_ = has_mmproj;
+        active_profile_ = profile;
         state_ = "loading";
         last_error_.clear();
     }
@@ -1561,9 +2248,8 @@ bool EngineManager::load_model(const std::string& model_name,
     config::log_info("engines", "Started llama-server (PID " + std::to_string(launched_pid) +
                      ") for " + model.name + " on 127.0.0.1:" + std::to_string(bind_port));
 
-    // Poll http://127.0.0.1:<port>/health until HTTP 200 (up to 60s) or process exit.
     const std::string health_url = "http://127.0.0.1:" + std::to_string(bind_port) + "/health";
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
 
     while (std::chrono::steady_clock::now() < deadline) {
         {
@@ -1612,7 +2298,6 @@ bool EngineManager::load_model(const std::string& model_name,
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 
-    // Timed out after 60s — clean up child process.
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (process_pid_ == launched_pid) {
@@ -1620,23 +2305,33 @@ bool EngineManager::load_model(const std::string& model_name,
             process_pid_ = 0;
             port_ = 0;
             state_ = "error";
-            last_error_ = "Timed out waiting for llama-server /health (60s)";
+            last_error_ = "Timed out waiting for llama-server /health (120s)";
         }
     }
 
-    if (error_out) *error_out = "Timed out waiting for llama-server /health (60s)";
-    config::log_error("engines", "Timed out waiting for llama-server /health (60s)");
+    if (error_out) *error_out = "Timed out waiting for llama-server /health (120s)";
+    config::log_error("engines", "Timed out waiting for llama-server /health (120s)");
     return false;
 #endif
 }
 
 bool EngineManager::is_running() const {
-    std::lock_guard<std::mutex> lock(mu_);
+    int p = 0;
+    bool strata = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (strata_detached_) {
+            strata = true;
+            p = port_;
+        } else {
 #ifdef _WIN32
-    return process_handle_ != nullptr && is_process_alive(process_handle_);
+            return process_handle_ != nullptr && is_process_alive(process_handle_);
 #else
-    return process_pid_ != 0 && is_posix_process_alive(process_pid_);
+            return process_pid_ != 0 && is_posix_process_alive(process_pid_);
 #endif
+        }
+    }
+    return strata && tcp_port_open_local(p);
 }
 
 int EngineManager::port() const {
@@ -1654,30 +2349,81 @@ std::string EngineManager::active_backend() const {
     return active_backend_;
 }
 
-json EngineManager::status_json() const {
+std::string EngineManager::active_engine_id() const {
     std::lock_guard<std::mutex> lock(mu_);
-#ifdef _WIN32
-    const bool alive = (process_handle_ != nullptr && is_process_alive(process_handle_));
-#else
-    const bool alive = (process_pid_ != 0 && is_posix_process_alive(process_pid_));
-#endif
-    std::string st = state_;
-    std::string err = last_error_;
+    return active_engine_id_;
+}
 
-    if (state_ == "ready" && !alive) {
-        st = "error";
-        if (err.empty()) {
-            err = "llama-server process exited unexpectedly";
+json EngineManager::status_json() const {
+    bool strata = false;
+    int p = 0;
+    std::string st, err, mod, be, eid, ename, arch, prof;
+    uint64_t sz = 0;
+    int ctx = 0, max_ctx = 0;
+    bool moe = false, vis = false, proc_alive = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        strata = strata_detached_;
+        p = port_;
+        st = state_;
+        err = last_error_;
+        mod = active_model_;
+        be = active_backend_;
+        eid = active_engine_id_;
+        ename = active_engine_name_;
+        arch = active_arch_;
+        sz = active_size_bytes_;
+        ctx = active_ctx_;
+        max_ctx = active_max_ctx_;
+        moe = active_is_moe_;
+        vis = active_vision_;
+        prof = active_profile_;
+        if (!strata) {
+#ifdef _WIN32
+            proc_alive = (process_handle_ != nullptr && is_process_alive(process_handle_));
+#else
+            proc_alive = (process_pid_ != 0 && is_posix_process_alive(process_pid_));
+#endif
         }
     }
 
+    const bool alive = strata ? tcp_port_open_local(p) : proc_alive;
+    if (st == "ready" && !alive) {
+        st = "error";
+        if (err.empty()) {
+            err = ename + " process exited unexpectedly";
+        }
+    }
+    const bool running = alive && st == "ready";
+    const json cfg = config::load_config();
+    std::string cfg_prof = to_lower_ascii(trim(config::get_string(cfg, "performance_profile", "turbo")));
+    if (cfg_prof != "turbo" && cfg_prof != "balanced" && cfg_prof != "ram_safe") cfg_prof = "turbo";
+
+    auto snap = hw::live_performance_snapshot();
+    json gpus = snap.contains("gpus") ? snap["gpus"] : json::array();
+
     return json{
-        {"running", alive && st == "ready"},
+        {"ok", true},
+        {"running", running},
         {"state", st},
-        {"model", active_model_},
-        {"port", alive ? port_ : 0},
-        {"backend", active_backend_},
-        {"ctx", active_ctx_},
+        {"model", running || !mod.empty() ? json(mod) : json(nullptr)},
+        {"port", alive ? p : 0},
+        {"backend", be},
+        {"engine", running ? eid : "llamacpp"},
+        {"engine_name", running ? ename : "llama.cpp"},
+        {"arch", running && !arch.empty() ? json(arch) : json(nullptr)},
+        {"size", running ? sz : 0},
+        {"ctx", running ? ctx : 0},
+        {"max_ctx", running ? max_ctx : 0},
+        {"is_moe", running && moe},
+        {"vision", running && vis},
+        {"performance_profile", cfg_prof},
+        {"actual_performance_profile", running ? json(prof) : json(nullptr)},
+        {"gpus", gpus},
+        {"boot", {{"percent", 100}, {"step", "Ready"}, {"ready", true}}},
+        {"notices", json::array()},
+        {"stats", {{"peaks", json::object()}, {"current", nullptr}}},
+        {"engine_updates", json::object()},
         {"error", err}
     };
 }

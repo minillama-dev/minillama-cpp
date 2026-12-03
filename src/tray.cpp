@@ -136,6 +136,14 @@ HICON create_fallback_tray_icon() {
 
 HICON load_tray_icon(bool& owned_out) {
     owned_out = false;
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    HICON hResIcon = static_cast<HICON>(LoadImageW(
+        hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (hResIcon) {
+        owned_out = true;
+        return hResIcon;
+    }
     std::error_code ec;
     const auto ico_path = config::assets_dir() / "minillama.ico";
     if (std::filesystem::is_regular_file(ico_path, ec)) {
@@ -217,9 +225,9 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
     switch (msg) {
     case kTrayCallbackMsg: {
         const UINT event = static_cast<UINT>(lparam & 0xFFFF);
-        if (event == WM_LBUTTONDBLCLK) {
+        if (event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK) {
             if (state) {
-                open_dashboard_in_browser(state->port);
+                open_dashboard_in_app(state->port);
             }
         } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
             show_context_menu(hwnd);
@@ -231,7 +239,7 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         const UINT_PTR cmd = LOWORD(wparam);
         if (cmd == kCmdOpenDashboard) {
             if (state) {
-                open_dashboard_in_browser(state->port);
+                open_dashboard_in_app(state->port);
             }
         } else if (cmd == kCmdToggleAutostart) {
             const bool next = !is_autostart_enabled();
@@ -286,6 +294,15 @@ bool is_autostart_enabled() {
 }
 
 bool set_autostart(bool enable) {
+    // Clean up any legacy Startup folder .lnk to avoid duplicate launches on login
+    wchar_t appdata_buf[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata_buf))) {
+        std::error_code ec;
+        std::filesystem::remove(
+            std::filesystem::path(appdata_buf) / L"Microsoft" / L"Windows" / L"Start Menu" / L"Programs" / L"Startup" / L"MiniLlama.lnk",
+            ec);
+    }
+
     HKEY hkey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER,
                         kRunKeyPath,
@@ -303,7 +320,11 @@ bool set_autostart(bool enable) {
     if (enable) {
         const std::wstring exe = get_executable_path_w();
         if (!exe.empty()) {
-            const std::wstring cmd = L"\"" + exe + L"\" daemon --tray";
+            std::error_code ec;
+            const auto app_exe = std::filesystem::path(exe).parent_path() / L"minillama-app.exe";
+            const std::wstring cmd = std::filesystem::is_regular_file(app_exe, ec)
+                ? (L"\"" + app_exe.wstring() + L"\" --daemon")
+                : (L"\"" + exe + L"\" daemon --tray");
             const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
             const LONG rc = RegSetValueExW(hkey,
                                            kRunValueName,
@@ -326,6 +347,75 @@ void open_dashboard_in_browser(int port) {
     const int effective_port = (port > 0) ? port : 11434;
     const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(effective_port) + L"/";
     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+bool launch_desktop_app_host(int port, bool daemon_only) {
+    const int effective_port = (port > 0) ? port : 11434;
+    const std::wstring exe = get_executable_path_w();
+    if (exe.empty()) return false;
+    std::error_code ec;
+    const auto app_exe = std::filesystem::path(exe).parent_path() / L"minillama-app.exe";
+    if (!std::filesystem::is_regular_file(app_exe, ec)) {
+        return false;
+    }
+    std::wstring cmd = L"\"" + app_exe.wstring() + L"\" --port " + std::to_wstring(effective_port);
+    if (daemon_only) {
+        cmd += L" --daemon";
+    }
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        app_exe.c_str(),
+        cmd_buf.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        DETACHED_PROCESS,
+        nullptr,
+        app_exe.parent_path().c_str(),
+        &si,
+        &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    return false;
+}
+
+bool stop_desktop_app_host(int port) {
+    const int effective_port = (port > 0) ? port : 11434;
+    const std::wstring exe = get_executable_path_w();
+    if (!exe.empty()) {
+        std::error_code ec;
+        const auto app_exe = std::filesystem::path(exe).parent_path() / L"minillama-app.exe";
+        if (std::filesystem::is_regular_file(app_exe, ec)) {
+            std::wstring cmd = L"\"" + app_exe.wstring() + L"\" --quit --port " + std::to_wstring(effective_port);
+            std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+            cmd_buf.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(app_exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, app_exe.parent_path().c_str(), &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 3000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void open_dashboard_in_app(int port) {
+    if (launch_desktop_app_host(port, false)) {
+        return;
+    }
+    open_dashboard_in_browser(port);
 }
 
 int run_tray_loop(int http_port, std::function<void()> on_quit) {
@@ -561,6 +651,67 @@ void open_dashboard_in_browser(int port) {
     spawn_browser_detached("open", url);
 }
 
+void open_dashboard_in_app(int port) {
+    const int effective_port = (port > 0) ? port : 11434;
+    const std::string app_arg = "--app=http://127.0.0.1:" + std::to_string(effective_port) + "/";
+    const char* browsers[] = {
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    };
+    std::error_code ec;
+    for (const char* b : browsers) {
+        if (std::filesystem::is_regular_file(b, ec)) {
+            spawn_browser_detached(b, app_arg);
+            return;
+        }
+    }
+    open_dashboard_in_browser(effective_port);
+}
+
+bool launch_desktop_app_host(int port, bool daemon_only) {
+    const std::string exe = get_executable_path_macos();
+    if (exe.empty()) return false;
+    const int effective_port = (port > 0) ? port : 11434;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        pid_t gpid = ::fork();
+        if (gpid == 0) {
+            int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDIN_FILENO);
+                ::dup2(devnull, STDOUT_FILENO);
+                ::dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) ::close(devnull);
+            }
+            std::string p_str = std::to_string(effective_port);
+            std::string arg1 = "daemon";
+            std::string arg2 = "--port";
+            std::string exe_copy = exe;
+            char* argv[] = {exe_copy.data(), arg1.data(), arg2.data(), p_str.data(), nullptr};
+            ::execv(exe.c_str(), argv);
+            ::_exit(127);
+        }
+        ::_exit(0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    if (!daemon_only) {
+        struct timespec ts{0, 400 * 1000 * 1000};
+        ::nanosleep(&ts, nullptr);
+        open_dashboard_in_app(effective_port);
+    }
+    return true;
+}
+
+bool stop_desktop_app_host(int /*port*/) {
+    return false;
+}
+
 int run_tray_loop(int http_port, std::function<void()> on_quit) {
     g_tray_stop_requested = 0;
 
@@ -740,6 +891,69 @@ void open_dashboard_in_browser(int port) {
     const int effective_port = (port > 0) ? port : 11434;
     const std::string url = "http://127.0.0.1:" + std::to_string(effective_port) + "/";
     spawn_browser_detached("xdg-open", url);
+}
+
+void open_dashboard_in_app(int port) {
+    const int effective_port = (port > 0) ? port : 11434;
+    const std::string app_arg = "--app=http://127.0.0.1:" + std::to_string(effective_port) + "/";
+    const char* browsers[] = {
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/brave-browser",
+        "/usr/bin/microsoft-edge",
+    };
+    std::error_code ec;
+    for (const char* b : browsers) {
+        if (std::filesystem::is_regular_file(b, ec)) {
+            spawn_browser_detached(b, app_arg);
+            return;
+        }
+    }
+    open_dashboard_in_browser(effective_port);
+}
+
+bool launch_desktop_app_host(int port, bool daemon_only) {
+    const std::string exe = get_executable_path_linux();
+    if (exe.empty()) return false;
+    const int effective_port = (port > 0) ? port : 11434;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::setsid();
+        pid_t gpid = ::fork();
+        if (gpid == 0) {
+            int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDIN_FILENO);
+                ::dup2(devnull, STDOUT_FILENO);
+                ::dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) ::close(devnull);
+            }
+            std::string p_str = std::to_string(effective_port);
+            std::string arg1 = "daemon";
+            std::string arg2 = "--port";
+            std::string exe_copy = exe;
+            char* argv[] = {exe_copy.data(), arg1.data(), arg2.data(), p_str.data(), nullptr};
+            ::execv(exe.c_str(), argv);
+            ::_exit(127);
+        }
+        ::_exit(0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    if (!daemon_only) {
+        struct timespec ts{0, 400 * 1000 * 1000};
+        ::nanosleep(&ts, nullptr);
+        open_dashboard_in_app(effective_port);
+    }
+    return true;
+}
+
+bool stop_desktop_app_host(int /*port*/) {
+    return false;
 }
 
 int run_tray_loop(int http_port, std::function<void()> on_quit) {

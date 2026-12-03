@@ -213,6 +213,80 @@ static void test_hw_sha256_and_live_http_server() {
 
     auto r_ui = minillama::net::http_get(base + "/");
     CHECK(r_ui.ok() && r_ui.body.find("<html") != std::string::npos, "GET / serves dashboard HTML");
+    CHECK(r_ui.body.find("html[data-platform=\"pc\"]") != std::string::npos, "GET / includes strict PC GUI separation rules");
+
+    // Verify full dashboard route parity (zero 404s)
+    const std::vector<std::string> required_get_routes = {
+        "/healthz",
+        "/api/app/ui-version",
+        "/api/status",
+        "/api/ps",
+        "/api/hw",
+        "/api/performance",
+        "/api/recommendations",
+        "/api/config",
+        "/api/models",
+        "/api/engines",
+        "/api/modules",
+        "/api/modules/install-status",
+        "/api/comfy/status",
+        "/api/media/models",
+        "/api/media/presets",
+        "/api/media/prompts",
+        "/api/media/gallery",
+        "/api/media/jobs",
+        "/api/media/pull-status",
+        "/api/lan",
+        "/api/android/apk-version",
+        "/api/android/build-status",
+        "/api/android/crash-logs",
+        "/api/providers",
+        "/api/mcp/servers",
+        "/api/extensions",
+        "/api/version",
+        "/api/tags",
+        "/v1/models",
+        "/minillama/ps",
+        "/minillama/boot",
+        "/minillama/stats",
+        "/minillama/notices",
+        "/minillama/models",
+        "/minillama/models/pull-status",
+        "/minillama/engines",
+        "/minillama/engines/all",
+        "/minillama/engines/update-status",
+        "/minillama/update-status",
+        "/minillama/performance",
+        "/minillama/lan",
+        "/minillama/lan/code",
+        "/minillama/engine-question",
+        "/minillama/tune-question"
+    };
+    for (const auto& route : required_get_routes) {
+        auto r = minillama::net::http_get(base + route, {{"X-MiniLlama", "1"}});
+        CHECK(r.ok(), "GET " + route + " returned HTTP " + std::to_string(r.status));
+    }
+
+    auto r_eng_all = minillama::net::http_get(base + "/minillama/engines/all");
+    auto j_eng_all = json::parse(r_eng_all.body, nullptr, false);
+    CHECK(j_eng_all.is_object() && j_eng_all.contains("engines") && j_eng_all["engines"].is_array() &&
+              j_eng_all["engines"].size() >= 5,
+          "/minillama/engines/all lists all 5 engine families");
+
+    auto r_mmodels = minillama::net::http_get(base + "/minillama/models");
+    auto j_mmodels = json::parse(r_mmodels.body, nullptr, false);
+    CHECK(j_mmodels.is_object() && j_mmodels.contains("models") && j_mmodels["models"].is_array(),
+          "/minillama/models wraps models in object");
+
+    auto r_perf = minillama::net::http_get(base + "/minillama/performance");
+    auto j_perf = json::parse(r_perf.body, nullptr, false);
+    CHECK(j_perf.is_object() && j_perf.contains("host") && j_perf.contains("profiles") && j_perf.contains("tuning"),
+          "/minillama/performance includes host, profiles, and tuning objects");
+
+    auto r_media = minillama::net::http_get(base + "/api/media/models");
+    auto j_media = json::parse(r_media.body, nullptr, false);
+    CHECK(j_media.is_object() && j_media.value("ok", false) && j_media.contains("models") && j_media.contains("samplers"),
+          "/api/media/models returns full media_models_payload_json schema");
 
     srv.stop();
 }

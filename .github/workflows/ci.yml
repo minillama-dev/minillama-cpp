@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +29,59 @@ jobs:
           else
             ./build/test_minillama_cpp
           fi
-      - name: Verify macOS Apple Silicon (arm64) Build
-        if: runner.os == 'macOS'
+      - name: Verify & Package Unix Release Artifacts
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          cmake -S . -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
-          cmake --build build-arm64 --parallel
-          lipo -info ./build-arm64/minillama ./build-arm64/minillama_installer_unix_stub
+          mkdir -p dist
+          PACK_ASSETS="assets/dashboard.html=assets/dashboard.html assets/minillama.png=assets/minillama.png assets/minillama.ico=assets/minillama.ico assets/icon-192.png=assets/icon-192.png assets/icon-512.png=assets/icon-512.png assets/icon-maskable-512.png=assets/icon-maskable-512.png assets/apple-touch-icon.png=assets/apple-touch-icon.png assets/manifest.json=assets/manifest.json assets/sw.js=assets/sw.js"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ARCH=$(uname -m)
+            if [ "$ARCH" = "aarch64" ]; then SUF="linux-arm64"; else SUF="linux-x86_64"; fi
+            strip ./build/minillama ./build/minillama_installer_unix_stub
+            cp ./build/minillama "dist/minillama-$SUF"
+            ./build/minillama_packer ./build/minillama_installer_unix_stub "dist/MiniLlama-Setup-$SUF" minillama="dist/minillama-$SUF" $PACK_ASSETS
+            chmod +x "dist/minillama-$SUF" "dist/MiniLlama-Setup-$SUF"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            strip -x ./build/minillama ./build/minillama_installer_unix_stub
+            cp ./build/minillama dist/minillama-macos-x86_64
+            ./build/minillama_packer ./build/minillama_installer_unix_stub dist/MiniLlama-Setup-macos-x86_64 minillama=dist/minillama-macos-x86_64 $PACK_ASSETS
+            chmod +x dist/minillama-macos-x86_64 dist/MiniLlama-Setup-macos-x86_64
+
+            cmake -S . -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+            cmake --build build-arm64 --parallel
+            lipo -info ./build-arm64/minillama ./build-arm64/minillama_installer_unix_stub
+            strip -x ./build-arm64/minillama ./build-arm64/minillama_installer_unix_stub
+            cp ./build-arm64/minillama dist/minillama-macos-arm64
+            ./build/minillama_packer ./build-arm64/minillama_installer_unix_stub dist/MiniLlama-Setup-macos-arm64 minillama=dist/minillama-macos-arm64 $PACK_ASSETS
+            chmod +x dist/minillama-macos-arm64 dist/MiniLlama-Setup-macos-arm64
+
+            for MA in x86_64 arm64; do
+              rm -rf "Install MiniLlama.app"
+              mkdir -p "Install MiniLlama.app/Contents/MacOS" "Install MiniLlama.app/Contents/Resources"
+              cp "dist/MiniLlama-Setup-macos-$MA" "Install MiniLlama.app/Contents/MacOS/MiniLlama-Setup"
+              chmod +x "Install MiniLlama.app/Contents/MacOS/MiniLlama-Setup"
+              cp assets/minillama.png "Install MiniLlama.app/Contents/Resources/minillama.png"
+              cat > "Install MiniLlama.app/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Install MiniLlama</string>
+            <key>CFBundleDisplayName</key><string>Install MiniLlama</string>
+            <key>CFBundleIdentifier</key><string>com.minillama.installer</string>
+            <key>CFBundleVersion</key><string>1.2.0</string>
+            <key>CFBundleExecutable</key><string>MiniLlama-Setup</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+          </dict></plist>
+          EOF
+              sed -i '' 's/^          //' "Install MiniLlama.app/Contents/Info.plist"
+              zip -r -q "dist/MiniLlama-Setup-macos-$MA.app.zip" "Install MiniLlama.app"
+              rm -rf "Install MiniLlama.app"
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows'
+        with:
+          name: unix-dist-${{ matrix.os }}
+          path: dist/*
