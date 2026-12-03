@@ -142,8 +142,11 @@ int default_port_from_config() {
 
 std::string default_host_from_config() {
     const json cfg = config::load_config();
-    const std::string h = config::get_string(cfg, "host", "0.0.0.0");
-    return h.empty() ? std::string("0.0.0.0") : h;
+    if (config::get_bool(cfg, "lan_mode", false)) {
+        return "0.0.0.0";
+    }
+    const std::string h = config::get_string(cfg, "host", "127.0.0.1");
+    return h.empty() ? std::string("127.0.0.1") : h;
 }
 
 void print_help() {

@@ -13,6 +13,7 @@ using json = nlohmann::json;
 
 std::vector<std::string> detect_lan_ips();
 std::string get_or_create_pair_token();
+std::string active_lan_token();
 json lan_info_json(int http_port);
 
 // Full Phone Link / LAN state, pairing codes, and ISO/IEC 18004 QR SVG generator

@@ -1118,6 +1118,10 @@ bool verify_pairing_code(const std::string& raw_code, std::string& token_out) {
     return !token_out.empty();
 }
 
+std::string active_lan_token() {
+    return ensure_lan_token(false);
+}
+
 json minillama_lan_status_json(int http_port) {
     json cfg = config::load_config();
     const bool enabled = config::get_bool(cfg, "lan_mode", false);
@@ -1158,7 +1162,7 @@ json minillama_lan_status_json(int http_port) {
     std::string ports_csv = std::to_string(http_port) + "," + std::to_string(hport);
 #ifdef _WIN32
     const std::string add_cmd =
-        "netsh advfirewall firewall add rule name=\"MiniLlama LAN dashboard\" dir=in action=allow protocol=TCP localport=" + ports_csv + " profile=private";
+        "netsh advfirewall firewall add rule name=\"MiniLlama LAN dashboard\" dir=in action=allow protocol=TCP localport=" + ports_csv + " profile=private,public remoteip=localsubnet";
     const std::string del_cmd =
         "netsh advfirewall firewall delete rule name=\"MiniLlama LAN dashboard\"";
 #else
@@ -1167,15 +1171,103 @@ json minillama_lan_status_json(int http_port) {
     const std::string del_cmd =
         "sudo ufw delete allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp";
 #endif
+    bool fw_present = enabled;
+    bool fw_ok = true;
+    std::string fw_err;
+#ifdef _WIN32
+    if (enabled) {
+        static std::mutex fw_mu;
+        static double fw_checked_at = 0.0;
+        static bool fw_cached_present = true;
+        static bool fw_cached_public_ok = true;
+        const double now_s = now_unix_seconds();
+        bool need_probe = false;
+        {
+            std::lock_guard<std::mutex> lk(fw_mu);
+            if (now_s - fw_checked_at > 15.0) need_probe = true;
+        }
+        if (need_probe) {
+            std::string fw_out;
+            SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+            HANDLE hRead = nullptr, hWrite = nullptr;
+            if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
+                SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+                si.wShowWindow = SW_HIDE;
+                si.hStdOutput = hWrite;
+                si.hStdError = hWrite;
+                PROCESS_INFORMATION pi{};
+                std::wstring cmd = L"netsh advfirewall firewall show rule name=\"MiniLlama LAN dashboard\"";
+                std::vector<wchar_t> cbuf(cmd.begin(), cmd.end());
+                cbuf.push_back(L'\0');
+                if (CreateProcessW(nullptr, cbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    CloseHandle(hWrite);
+                    hWrite = nullptr;
+                    char buf[1024];
+                    DWORD got = 0;
+                    while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                        fw_out.append(buf, got);
+                    }
+                    WaitForSingleObject(pi.hProcess, 4000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                if (hWrite) CloseHandle(hWrite);
+                CloseHandle(hRead);
+            }
+            const std::string low = to_lower(fw_out);
+            const bool found = !low.empty() &&
+                               low.find("no rules match") == std::string::npos &&
+                               low.find("keine regeln") == std::string::npos &&
+                               (low.find("minillama lan dashboard") != std::string::npos ||
+                                low.find("enabled") != std::string::npos ||
+                                low.find("aktiviert") != std::string::npos);
+            bool allows_public = false;
+            if (found) {
+                std::istringstream fss(low);
+                std::string fline;
+                while (std::getline(fss, fline)) {
+                    if (fline.find("profil") != std::string::npos) {
+                        if (fline.find("public") != std::string::npos ||
+                            fline.find("ffentlich") != std::string::npos ||
+                            fline.find("any") != std::string::npos ||
+                            fline.find("beliebig") != std::string::npos) {
+                            allows_public = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(fw_mu);
+            fw_cached_present = found;
+            fw_cached_public_ok = allows_public;
+            fw_checked_at = now_s;
+        }
+        {
+            std::lock_guard<std::mutex> lk(fw_mu);
+            fw_present = fw_cached_present;
+            if (!fw_cached_present) {
+                fw_ok = false;
+                fw_err = "Windows Firewall rule missing";
+            } else if (!fw_cached_public_ok) {
+                fw_ok = false;
+                fw_err = "Firewall rule allows Private Wi-Fi only (set Wi-Fi to Private or run command below for phone hotspots)";
+            }
+        }
+    }
+#endif
     json fw = {
-        {"ok", true},
+        {"ok", fw_ok},
         {"rule", "MiniLlama LAN dashboard"},
         {"port", std::to_string(http_port)},
         {"ports", ports_csv},
-        {"present", enabled},
+        {"present", fw_present},
         {"command", add_cmd},
         {"add", add_cmd},
         {"delete", del_cmd},
+        {"error", fw_err.empty() ? json(nullptr) : json(fw_err)},
     };
 
     return json{

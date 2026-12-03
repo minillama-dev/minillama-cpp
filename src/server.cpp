@@ -1412,6 +1412,73 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
     svr.set_write_timeout(300, 0);
     svr.set_payload_max_length(64ULL * 1024ULL * 1024ULL);
 
+    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) -> httplib::Server::HandlerResponse {
+        const std::string& addr = req.remote_addr;
+        const bool is_loopback = (addr.empty() || addr == "127.0.0.1" || addr == "::1" || addr == "::ffff:127.0.0.1");
+        if (is_loopback) {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+        if (req.method == "OPTIONS") {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+
+        const json cfg = config::load_config();
+        if (!config::get_bool(cfg, "lan_mode", false)) {
+            add_cors_headers(res);
+            send_error(res, 403, "Phone link (LAN mode) is disabled on this PC");
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        const std::string expected_tok = lan::active_lan_token();
+        std::string supplied_tok;
+        bool from_query = false;
+        if (req.has_param("token")) {
+            supplied_tok = req.get_param_value("token");
+            from_query = true;
+        }
+        if (supplied_tok.empty() && req.has_header("X-MiniLlama-Token")) {
+            supplied_tok = req.get_header_value("X-MiniLlama-Token");
+        }
+        if (supplied_tok.empty() && req.has_header("Authorization")) {
+            std::string auth = req.get_header_value("Authorization");
+            if (auth.size() > 7 && to_lower_ascii(auth.substr(0, 7)) == "bearer ") {
+                supplied_tok = auth.substr(7);
+            }
+        }
+        if (supplied_tok.empty() && req.has_header("Cookie")) {
+            const std::string ck = req.get_header_value("Cookie");
+            const std::string key = "minillama_token=";
+            size_t pos = ck.find(key);
+            if (pos != std::string::npos) {
+                pos += key.size();
+                size_t end = ck.find(';', pos);
+                supplied_tok = (end == std::string::npos) ? ck.substr(pos) : ck.substr(pos, end - pos);
+            }
+        }
+
+        const bool token_ok = !expected_tok.empty() && !supplied_tok.empty() && supplied_tok == expected_tok;
+        if (token_ok && from_query) {
+            res.set_header("Set-Cookie", "minillama_token=" + expected_tok + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000");
+        }
+
+        const std::string& p = req.path;
+        const bool is_public_bootstrap =
+            (p == "/healthz" || p == "/api/health" || p == "/minillama/lan/pair" ||
+             p == "/manifest.json" || p == "/assets/manifest.json" ||
+             p == "/sw.js" || p == "/assets/sw.js" ||
+             p == "/favicon.ico" || p == "/minillama.ico" ||
+             p == "/minillama.png" || p == "/apple-touch-icon.png" ||
+             p.rfind("/assets/", 0) == 0 || p.rfind("/icon-", 0) == 0);
+
+        if (token_ok || is_public_bootstrap) {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+
+        add_cors_headers(res);
+        send_error(res, 401, "Valid Phone Link token required");
+        return httplib::Server::HandlerResponse::Handled;
+    });
+
     svr.set_post_routing_handler([](const httplib::Request&, httplib::Response& res) {
         add_cors_headers(res);
     });
@@ -1600,7 +1667,7 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             {"daemon", {
                 {"runtime", "cpp"},
                 {"version", config::kVersion},
-                {"host", host_},
+                {"host", this->host()},
                 {"port", port_}
             }},
             {"engine", eng_st},
@@ -2537,7 +2604,15 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
             send_error(res, 400, "Expected JSON object body");
             return;
         }
-        send_json(res, lan::update_minillama_lan(body, port_));
+        const json st = lan::update_minillama_lan(port_, body);
+        send_json(res, st);
+        const std::string desired_host = st.value("enabled", false) ? "0.0.0.0" : "127.0.0.1";
+        if (desired_host != this->host()) {
+            std::thread([this, desired_host]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                request_rebind(desired_host);
+            }).detach();
+        }
     });
 
     svr.Get("/minillama/lan/code", [](const httplib::Request& req, httplib::Response& res) {
@@ -3117,19 +3192,41 @@ MiniLlamaServer::~MiniLlamaServer() {
     stop();
 }
 
+void MiniLlamaServer::request_rebind(const std::string& new_host) {
+    if (stop_requested_.load() || !running_.load() || !impl_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(host_mu_);
+        if (host_ == new_host) {
+            return;
+        }
+        host_ = new_host;
+    }
+    rebind_requested_.store(true);
+    impl_->svr.stop();
+}
+
 bool MiniLlamaServer::start_blocking() {
     if (running_.load()) {
         return true;
     }
-    if (!impl_->svr.bind_to_port(host_, port_)) {
-        config::log_error("server", "Failed to bind HTTP server on " + host_ + ":" + std::to_string(port_));
-        return false;
-    }
-    running_.store(true);
-    config::log_info("server", "MiniLlama HTTP server listening on http://" + host_ + ":" + std::to_string(port_));
-    const bool ok = impl_->svr.listen_after_bind();
+    stop_requested_.store(false);
+    bool overall_ok = false;
+    do {
+        rebind_requested_.store(false);
+        const std::string cur_host = host();
+        if (!impl_->svr.bind_to_port(cur_host, port_)) {
+            config::log_error("server", "Failed to bind HTTP server on " + cur_host + ":" + std::to_string(port_));
+            running_.store(false);
+            return false;
+        }
+        running_.store(true);
+        config::log_info("server", "MiniLlama HTTP server listening on http://" + cur_host + ":" + std::to_string(port_));
+        overall_ok = impl_->svr.listen_after_bind();
+    } while (rebind_requested_.load() && !stop_requested_.load());
     running_.store(false);
-    return ok;
+    return overall_ok;
 }
 
 bool MiniLlamaServer::start_async() {
@@ -3139,16 +3236,34 @@ bool MiniLlamaServer::start_async() {
     if (impl_->server_thread.joinable()) {
         impl_->server_thread.join();
     }
-    if (!impl_->svr.bind_to_port(host_, port_)) {
-        config::log_error("server", "Failed to bind HTTP server on " + host_ + ":" + std::to_string(port_));
+    stop_requested_.store(false);
+    rebind_requested_.store(false);
+    const std::string initial_host = host();
+    if (!impl_->svr.bind_to_port(initial_host, port_)) {
+        config::log_error("server", "Failed to bind HTTP server on " + initial_host + ":" + std::to_string(port_));
         return false;
     }
 
     running_.store(true);
-    config::log_info("server", "MiniLlama HTTP server listening (async) on http://" + host_ + ":" + std::to_string(port_));
+    config::log_info("server", "MiniLlama HTTP server listening (async) on http://" + initial_host + ":" + std::to_string(port_));
 
     impl_->server_thread = std::thread([this]() {
-        impl_->svr.listen_after_bind();
+        bool first = true;
+        for (;;) {
+            if (!first) {
+                const std::string cur_host = host();
+                if (!impl_->svr.bind_to_port(cur_host, port_)) {
+                    config::log_error("server", "Failed to rebind HTTP server on " + cur_host + ":" + std::to_string(port_));
+                    break;
+                }
+                config::log_info("server", "MiniLlama HTTP server rebound on http://" + cur_host + ":" + std::to_string(port_));
+            }
+            first = false;
+            impl_->svr.listen_after_bind();
+            if (!rebind_requested_.exchange(false) || stop_requested_.load()) {
+                break;
+            }
+        }
         running_.store(false);
     });
 
@@ -3164,6 +3279,8 @@ bool MiniLlamaServer::start_async() {
 }
 
 void MiniLlamaServer::stop() {
+    stop_requested_.store(true);
+    rebind_requested_.store(false);
     if (impl_) {
         impl_->svr.stop();
         if (impl_->server_thread.joinable()) {

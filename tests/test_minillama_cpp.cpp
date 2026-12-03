@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -6,6 +7,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "minillama/comfy.hpp"
@@ -319,7 +321,13 @@ static void test_hw_sha256_and_live_http_server() {
               "lan::qr_svg generates valid QR SVG modules for full token URLs");
 
         const json orig_cfg = minillama::config::load_config();
-        minillama::lan::update_minillama_lan(port, json{{"enabled", true}});
+        auto r_en = minillama::net::http_post_json(base + "/minillama/lan", json{{"enabled", true}});
+        CHECK(r_en.ok(), "POST /minillama/lan enabled=true returned 200");
+        // Wait briefly for live hot-rebind from 127.0.0.1 -> 0.0.0.0
+        for (int i = 0; i < 30 && srv.host() != "0.0.0.0"; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(srv.host() == "0.0.0.0", "Server hot-rebound to 0.0.0.0 when LAN mode enabled");
         auto r_qr = minillama::net::http_get(base + "/minillama/lan/qr");
         auto r_qr_https = minillama::net::http_get(base + "/minillama/lan/qr?https=1");
         minillama::config::save_config(orig_cfg);
