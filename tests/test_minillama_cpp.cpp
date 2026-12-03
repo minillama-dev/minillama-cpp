@@ -310,6 +310,27 @@ static void test_hw_sha256_and_live_http_server() {
               j_upd.contains("include_beta") && j_upd.contains("auto_update"),
           "/api/app/update-status reports cpp 0.2.1 and opt-in beta config");
 
+    // Verify QR code SVG generation directly AND live via /minillama/lan/qr when LAN mode is enabled
+    {
+        const std::string direct_svg = minillama::lan::qr_svg("http://192.168.1.50:11434/?token=0123456789abcdef0123456789abcdef0123456789abcdef");
+        CHECK(direct_svg.find("<svg ") != std::string::npos &&
+                  direct_svg.find("<path fill=\"#000000\" d=\"M") != std::string::npos &&
+                  direct_svg.find("QR unavailable") == std::string::npos,
+              "lan::qr_svg generates valid QR SVG modules for full token URLs");
+
+        const json orig_cfg = minillama::config::load_config();
+        minillama::lan::update_minillama_lan(port, json{{"enabled", true}});
+        auto r_qr = minillama::net::http_get(base + "/minillama/lan/qr");
+        auto r_qr_https = minillama::net::http_get(base + "/minillama/lan/qr?https=1");
+        minillama::config::save_config(orig_cfg);
+        CHECK(r_qr.ok() && r_qr.body.find("<svg ") != std::string::npos &&
+                  r_qr.body.find("<path fill=\"#000000\" d=\"M") != std::string::npos,
+              "GET /minillama/lan/qr returns valid QR SVG");
+        CHECK(r_qr_https.ok() && r_qr_https.body.find("<svg ") != std::string::npos &&
+                  r_qr_https.body.find("<path fill=\"#000000\" d=\"M") != std::string::npos,
+              "GET /minillama/lan/qr?https=1 falls back cleanly to valid QR SVG");
+    }
+
     srv.stop();
 }
 

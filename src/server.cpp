@@ -2563,13 +2563,26 @@ MiniLlamaServer::MiniLlamaServer(engines::EngineManager& mgr, std::string host, 
         });
     });
 
-    svr.Get("/minillama/lan/qr", [this](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/minillama/lan/qr", [this](const httplib::Request& req, httplib::Response& res) {
         auto st = lan::minillama_lan_status_json(port_);
         if (!st.value("enabled", false)) {
             send_error(res, 404, "LAN mode is off");
             return;
         }
-        std::string url = st.value("pair_url", "");
+        auto pick_str = [&](const char* key) -> std::string {
+            if (st.contains(key) && st[key].is_string()) {
+                return st[key].get<std::string>();
+            }
+            return {};
+        };
+        std::string url;
+        if (req_flag(req, "https") && st.value("https_active", false)) {
+            url = pick_str("https_url");
+            if (url.empty()) url = pick_str("https_mdns_url");
+        }
+        if (url.empty()) url = pick_str("url");
+        if (url.empty()) url = pick_str("pair_url");
+        if (url.empty()) url = pick_str("mdns_url");
         if (url.empty()) {
             send_error(res, 500, "No LAN IPv4 address was found");
             return;

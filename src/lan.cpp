@@ -1156,18 +1156,26 @@ json minillama_lan_status_json(int http_port) {
     }
 
     std::string ports_csv = std::to_string(http_port) + "," + std::to_string(hport);
+#ifdef _WIN32
+    const std::string add_cmd =
+        "netsh advfirewall firewall add rule name=\"MiniLlama LAN dashboard\" dir=in action=allow protocol=TCP localport=" + ports_csv + " profile=private";
+    const std::string del_cmd =
+        "netsh advfirewall firewall delete rule name=\"MiniLlama LAN dashboard\"";
+#else
+    const std::string add_cmd =
+        "sudo ufw allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp";
+    const std::string del_cmd =
+        "sudo ufw delete allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp";
+#endif
     json fw = {
+        {"ok", true},
         {"rule", "MiniLlama LAN dashboard"},
         {"port", std::to_string(http_port)},
         {"ports", ports_csv},
-        {"present", true},
-#ifdef _WIN32
-        {"add", "netsh advfirewall firewall add rule name=\"MiniLlama LAN dashboard\" dir=in action=allow protocol=TCP localport=" + ports_csv + " profile=private"},
-        {"delete", "netsh advfirewall firewall delete rule name=\"MiniLlama LAN dashboard\""},
-#else
-        {"add", "sudo ufw allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp"},
-        {"delete", "sudo ufw delete allow from 192.168.0.0/16 to any port " + std::to_string(http_port) + " proto tcp"},
-#endif
+        {"present", enabled},
+        {"command", add_cmd},
+        {"add", add_cmd},
+        {"delete", del_cmd},
     };
 
     return json{
@@ -1176,13 +1184,18 @@ json minillama_lan_status_json(int http_port) {
         {"port", http_port},
         {"https_port", hport},
         {"https_active", false},
+        {"tls_available", false},
         {"ip", ip.empty() ? json(nullptr) : json(ip)},
         {"ips", ips},
         {"mdns_host", mdns},
         {"url", url_str.empty() ? json(nullptr) : json(url_str)},
+        {"pair_url", url_str.empty() ? json(nullptr) : json(url_str)},
         {"mdns_url", mdns_url_str.empty() ? json(nullptr) : json(mdns_url_str)},
         {"https_url", https_url_str.empty() ? json(nullptr) : json(https_url_str)},
         {"https_mdns_url", https_mdns_str.empty() ? json(nullptr) : json(https_mdns_str)},
+        {"qr", enabled ? json("/minillama/lan/qr") : json(nullptr)},
+        {"https_qr", enabled ? json("/minillama/lan/qr?https=1") : json(nullptr)},
+        {"pairing_code", enabled ? pairing_code_json(false) : json(nullptr)},
         {"ca_installed", false},
         {"ca_download_url", "/minillama/lan/ca.crt"},
         {"token_set", !tok.empty()},
@@ -1209,7 +1222,9 @@ json update_minillama_lan(int http_port, const json& patch) {
         }
         config::save_config(cfg);
     }
-    if (patch.is_object() && patch.value("rotate", false)) {
+    const bool do_rotate = patch.is_object() &&
+                           (patch.value("rotate", false) || patch.value("rotate_token", false));
+    if (do_rotate) {
         ensure_lan_token(true);
         pairing_code_json(true);
     } else if (patch.is_object() && patch.value("enabled", false)) {
